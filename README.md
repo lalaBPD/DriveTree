@@ -19,6 +19,7 @@
   - 无需注册或绑定 GitHub / Gitee。
   - **DVC** 将所有大文件按 MD5 内容寻址去重后上传至 Google Drive 仓库子目录 `files/md5/...`。
   - **Git 全量历史与轻量文本文件**（代码、配置、`.dvc` 指针、提交图谱）由 DriveTree 自动打包为 `_git/repo.bundle`，并在 Google Drive 同名文件中**原地原子更新**（保留同一云端 `fileId`，避免产生重复文件），完整支持多端拉取（Pull）、抓取（Fetch）与提交状态同步（`已推 Drive` / `未推送`）。
+  - **从 Google Drive 一键克隆纯云端仓库**：支持扫描云端根目录下的 DriveTree 仓库（展示仓库名、Git 包体积与修改时间），自动下载 `_git/repo.bundle` 还原全部分支与提交历史、自动写入本地 `.dvc/config.local` 凭据（本机可一键复用已绑定仓库凭据），并联动 `dvc pull` 拉取全部大文件。
 - **双轨模式（Git 远端 + Google Drive）**
   - 绑定 `origin`（GitHub / Gitee / GitLab）存放轻量代码、文档与 `.dvc` 指针；
   - 绑定 Google Drive 存放二进制大文件（模型权重、数据集、Blender 工程、视频素材等）；

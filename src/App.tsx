@@ -3,6 +3,7 @@ import { Cloud, FolderGit2, GitBranch, Plus } from 'lucide-react';
 import type {
   AppConfig,
   CommandResult,
+  GDriveCloneOptions,
   GDriveRemoteConfig,
   PushSessionDetail,
   RepoSummary,
@@ -112,6 +113,21 @@ export default function App() {
   for (const [k, v] of Object.entries(repoDataMap)) {
     summaryMap[k] = v.summary;
   }
+
+  const defaultDriveEntry = (() => {
+    const candidates: Array<[string, RepoTabData]> = [];
+    if (activeRepoPath && activeData) {
+      candidates.push([activeRepoPath, activeData]);
+    }
+    for (const [p, d] of Object.entries(repoDataMap)) {
+      if (p !== activeRepoPath) candidates.push([p, d]);
+    }
+    for (const [p, d] of candidates) {
+      const rem = d.dvcInfo.remotes.find((r) => r.isGDrive && r.folderId);
+      if (rem) return { repoPath: p, folderId: rem.folderId };
+    }
+    return null;
+  })();
 
   async function updateAndSaveConfig(partial: Partial<AppConfig>) {
     const next = await window.drivetree.config.update(partial);
@@ -407,6 +423,8 @@ export default function App() {
       {/* Modals */}
       {showAddRepo && (
         <AddRepoModal
+          defaultDriveRepoPath={defaultDriveEntry?.repoPath}
+          defaultDriveFolderId={defaultDriveEntry?.folderId}
           onClose={() => setShowAddRepo(false)}
           onOpenExisting={(dir) => openRepoTab(dir)}
           onInitNew={async (dir, withDvc) => {
@@ -432,6 +450,20 @@ export default function App() {
               } else {
                 showToast('克隆完成');
                 await openRepoTab(targetDir);
+              }
+            } finally {
+              setBusy(false);
+            }
+          }}
+          onCloneFromGDrive={async (options: GDriveCloneOptions) => {
+            setBusy(true);
+            try {
+              const res = await window.drivetree.repo.cloneFromGDrive(options);
+              if (res.code !== 0) {
+                showToast(res.stderr || '从 Google Drive 克隆失败', true);
+              } else {
+                showToast('已从 Google Drive 克隆并同步完成');
+                await openRepoTab(options.targetDir);
               }
             } finally {
               setBusy(false);

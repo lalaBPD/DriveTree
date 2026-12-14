@@ -195,7 +195,7 @@ export async function getAllCommitSummaries(
 export async function createGitBundle(cwd: string, bundlePath: string): Promise<CommandResult> {
   fs.mkdirSync(path.dirname(bundlePath), { recursive: true });
   if (fs.existsSync(bundlePath)) fs.rmSync(bundlePath, { force: true });
-  return git(cwd, ['bundle', 'create', bundlePath, '--all']);
+  return git(cwd, ['bundle', 'create', bundlePath, 'HEAD', '--all']);
 }
 
 export async function fetchAndMergeBundle(cwd: string, bundlePath: string): Promise<CommandResult> {
@@ -592,6 +592,77 @@ export async function cloneRepo(
   const parent = path.dirname(targetDir);
   fs.mkdirSync(parent, { recursive: true });
   return git(parent, ['clone', url, targetDir], onOutput);
+}
+
+export async function cloneRepoFromBundle(
+  bundlePath: string,
+  targetDir: string,
+  onOutput?: (chunk: string) => void
+): Promise<CommandResult> {
+  if (fs.existsSync(targetDir)) {
+    const stat = fs.statSync(targetDir);
+    if (!stat.isDirectory()) {
+      return { code: 1, stdout: '', stderr: '目标路径已存在且不是文件夹，请更换保存路径。' };
+    }
+    if (fs.readdirSync(targetDir).length > 0) {
+      return { code: 1, stdout: '', stderr: '目标目录已存在且不为空，请选择空目录或输入新的子文件夹路径。' };
+    }
+  }
+
+  const parent = path.dirname(targetDir);
+  fs.mkdirSync(parent, { recursive: true });
+
+  const cloneRes = await git(parent, ['clone', bundlePath, targetDir], onOutput);
+  if (cloneRes.code !== 0) return cloneRes;
+
+  const [localBrRes, remoteBrRes] = await Promise.all([
+    git(targetDir, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']),
+    git(targetDir, ['for-each-ref', '--format=%(refname:short)', 'refs/remotes/origin']),
+  ]);
+
+  const localBranches = new Set(
+    (localBrRes.code === 0 ? localBrRes.stdout : '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+
+  if (remoteBrRes.code === 0) {
+    for (const line of remoteBrRes.stdout.split(/\r?\n/)) {
+      const ref = line.trim();
+      if (!ref || ref === 'origin' || ref === 'origin/HEAD') continue;
+      if (!ref.startsWith('origin/')) continue;
+      const bName = ref.slice('origin/'.length);
+      if (!bName || localBranches.has(bName)) continue;
+      const brRes = await git(targetDir, ['branch', bName, `refs/remotes/origin/${bName}`]);
+      if (brRes.code === 0) {
+        localBranches.add(bName);
+      }
+    }
+  }
+
+  // Fallback for legacy bundles created with `--all` only (without explicit HEAD ref)
+  const headCheck = await git(targetDir, ['rev-parse', '--verify', 'HEAD']);
+  if (headCheck.code !== 0) {
+    const candidates = Array.from(localBranches);
+    const preferred =
+      candidates.find((b) => b === 'main') ||
+      candidates.find((b) => b === 'master') ||
+      candidates[0];
+    if (preferred) {
+      const coRes = await git(targetDir, ['checkout', preferred], onOutput);
+      if (coRes.code !== 0) return coRes;
+    }
+  }
+
+  // Remove the temporary bundle file remote so pure Google Drive mode stays clean
+  await git(targetDir, ['remote', 'remove', 'origin']);
+
+  return {
+    code: 0,
+    stdout: cloneRes.stdout || '已从 Google Drive Git 仓库包还原全部提交与分支。',
+    stderr: cloneRes.stderr,
+  };
 }
 
 export async function setOriginRemote(cwd: string, url: string): Promise<CommandResult> {

@@ -1,6 +1,14 @@
 import React, { useState } from 'react';
-import { FolderOpen, X } from 'lucide-react';
-import type { BranchInfo, DvcInfo, GDriveRemoteConfig, PushSessionDetail, RepoSummary } from '../types/drivetree';
+import { Cloud, FolderOpen, Loader2, RefreshCw, X } from 'lucide-react';
+import type {
+  BranchInfo,
+  DvcInfo,
+  GDriveCloneOptions,
+  GDriveRemoteConfig,
+  GDriveRemoteRepoEntry,
+  PushSessionDetail,
+  RepoSummary,
+} from '../types/drivetree';
 
 interface ModalShellProps {
   title: string;
@@ -40,6 +48,9 @@ interface AddRepoModalProps {
   onOpenExisting: (dir: string) => void;
   onInitNew: (dir: string, withDvc: boolean) => void;
   onClone: (url: string, targetDir: string, pullDvc: boolean) => void;
+  onCloneFromGDrive: (options: GDriveCloneOptions) => void;
+  defaultDriveRepoPath?: string;
+  defaultDriveFolderId?: string;
 }
 
 export const AddRepoModal: React.FC<AddRepoModalProps> = ({
@@ -47,12 +58,26 @@ export const AddRepoModal: React.FC<AddRepoModalProps> = ({
   onOpenExisting,
   onInitNew,
   onClone,
+  onCloneFromGDrive,
+  defaultDriveRepoPath,
+  defaultDriveFolderId,
 }) => {
-  const [mode, setMode] = useState<'menu' | 'clone' | 'init'>('menu');
+  const [mode, setMode] = useState<'menu' | 'clone' | 'clone-gdrive' | 'init'>('menu');
   const [cloneUrl, setCloneUrl] = useState('');
   const [targetDir, setTargetDir] = useState('');
   const [pullDvc, setPullDvc] = useState(true);
   const [withDvc, setWithDvc] = useState(true);
+
+  const [gdriveFolderInput, setGdriveFolderInput] = useState(defaultDriveFolderId || '');
+  const [gdriveSubpath, setGdriveSubpath] = useState('');
+  const [reuseSavedCreds, setReuseSavedCreds] = useState(Boolean(defaultDriveRepoPath));
+  const [authMode, setAuthMode] = useState<'custom_oauth' | 'default_oauth' | 'service_account'>('custom_oauth');
+  const [clientId, setClientId] = useState('');
+  const [clientSecret, setClientSecret] = useState('');
+  const [serviceAccountPath, setServiceAccountPath] = useState('');
+  const [scanning, setScanning] = useState(false);
+  const [scannedRepos, setScannedRepos] = useState<GDriveRemoteRepoEntry[] | null>(null);
+  const [gdriveError, setGdriveError] = useState<string | null>(null);
 
   async function pickExisting() {
     const dir = await window.drivetree.dialogs.selectDirectory('选择本地 Git / DVC 仓库目录');
@@ -67,8 +92,86 @@ export const AddRepoModal: React.FC<AddRepoModalProps> = ({
     if (dir) setTargetDir(dir);
   }
 
+  async function pickSaJson() {
+    const file = await window.drivetree.dialogs.selectJsonFile('选择 Service Account JSON 密钥文件');
+    if (file) setServiceAccountPath(file);
+  }
+
+  function validateGDriveAuthInput(): string | null {
+    if (!gdriveFolderInput.trim()) {
+      return '请输入 Google Drive 根目录或仓库目录链接 / Folder ID。';
+    }
+    if (!reuseSavedCreds) {
+      if (authMode === 'custom_oauth' && (!clientId.trim() || !clientSecret.trim())) {
+        return '自有 OAuth2 模式下请填写完整的 Client ID 和 Client Secret。';
+      }
+      if (authMode === 'service_account' && !serviceAccountPath.trim()) {
+        return 'Service Account 模式下请选择 JSON 密钥文件。';
+      }
+    }
+    return null;
+  }
+
+  async function handleScanGDriveRepos() {
+    setGdriveError(null);
+    const err = validateGDriveAuthInput();
+    if (err) {
+      setGdriveError(err);
+      return;
+    }
+    setScanning(true);
+    try {
+      const res = await window.drivetree.repo.listGDriveRepos({
+        folderInput: gdriveFolderInput.trim(),
+        authMode,
+        clientId: clientId.trim() || undefined,
+        clientSecret: clientSecret.trim() || undefined,
+        serviceAccountPath: serviceAccountPath.trim() || undefined,
+        reuseFromRepoPath: reuseSavedCreds ? defaultDriveRepoPath : undefined,
+      });
+      if (!res.ok) {
+        setGdriveError(res.error || '扫描云端仓库失败。');
+        setScannedRepos(null);
+      } else {
+        setScannedRepos(res.repos);
+        if (res.repos.length === 1 && !gdriveSubpath.trim()) {
+          setGdriveSubpath(res.repos[0].subpath);
+        }
+      }
+    } catch (e) {
+      setGdriveError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setScanning(false);
+    }
+  }
+
+  function handleStartGDriveClone() {
+    setGdriveError(null);
+    const err = validateGDriveAuthInput();
+    if (err) {
+      setGdriveError(err);
+      return;
+    }
+    if (!targetDir.trim()) {
+      setGdriveError('请先选择或输入本地保存路径。');
+      return;
+    }
+    onCloneFromGDrive({
+      folderInput: gdriveFolderInput.trim(),
+      subpath: gdriveSubpath.trim() || undefined,
+      targetDir: targetDir.trim(),
+      pullDvc,
+      authMode,
+      clientId: clientId.trim() || undefined,
+      clientSecret: clientSecret.trim() || undefined,
+      serviceAccountPath: serviceAccountPath.trim() || undefined,
+      reuseFromRepoPath: reuseSavedCreds ? defaultDriveRepoPath : undefined,
+    });
+    onClose();
+  }
+
   return (
-    <ModalShell title="添加 / 初始化仓库" onClose={onClose}>
+    <ModalShell title="添加 / 初始化仓库" onClose={onClose} wide={mode === 'clone-gdrive'}>
       {mode === 'menu' && (
         <div className="space-y-2">
           <button
@@ -78,6 +181,22 @@ export const AddRepoModal: React.FC<AddRepoModalProps> = ({
           >
             <div className="font-semibold text-[var(--dt-text)]">📂 打开本地 Git / DVC 仓库</div>
             <div className="text-[var(--dt-muted)] mt-0.5">导入已有项目目录，自动识别 .dvc 资产与 Google Drive 远端配置</div>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setGdriveError(null);
+              setMode('clone-gdrive');
+            }}
+            className="w-full p-3 rounded-lg border border-[var(--dt-border)] bg-[var(--dt-sidebar)] hover:bg-[var(--dt-hover)] text-left cursor-pointer transition"
+          >
+            <div className="font-semibold flex items-center gap-1.5" style={{ color: 'var(--dt-drive)' }}>
+              <Cloud className="w-4 h-4" />
+              <span>从 Google Drive 克隆纯云端仓库</span>
+            </div>
+            <div className="text-[var(--dt-muted)] mt-0.5">
+              无需 GitHub/Gitee：扫描并下载 Google Drive 上的 _git/repo.bundle 还原代码与提交历史，并自动拉取 DVC 大文件
+            </div>
           </button>
           <button
             type="button"
@@ -92,8 +211,8 @@ export const AddRepoModal: React.FC<AddRepoModalProps> = ({
             onClick={() => setMode('clone')}
             className="w-full p-3 rounded-lg border border-[var(--dt-border)] bg-[var(--dt-sidebar)] hover:bg-[var(--dt-hover)] text-left cursor-pointer transition"
           >
-            <div className="font-semibold text-[var(--dt-text)]">⬇ 克隆远程仓库 (Clone Git + DVC)</div>
-            <div className="text-[var(--dt-muted)] mt-0.5">从 GitHub / Gitee 克隆代码与指针，并联动从 Google Drive 拉取大文件</div>
+            <div className="font-semibold text-[var(--dt-text)]">⬇ 从 Git 远端克隆 (GitHub / Gitee + DVC)</div>
+            <div className="text-[var(--dt-muted)] mt-0.5">从 Git 远程仓库克隆代码与指针，并联动从 Google Drive 拉取大文件</div>
           </button>
         </div>
       )}
@@ -215,6 +334,232 @@ export const AddRepoModal: React.FC<AddRepoModalProps> = ({
               style={{ backgroundColor: 'var(--dt-accent)', color: 'var(--dt-accent-fg)' }}
             >
               开始克隆
+            </button>
+          </div>
+        </div>
+      )}
+
+      {mode === 'clone-gdrive' && (
+        <div className="space-y-3">
+          <div>
+            <label className="block font-medium mb-1">Google Drive 文件夹链接或 Folder ID</label>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={gdriveFolderInput}
+                onChange={(e) => setGdriveFolderInput(e.target.value)}
+                placeholder="粘贴 https://drive.google.com/drive/folders/xxx 或根目录 Folder ID"
+                className="flex-1 px-3 py-1.5 rounded-md border border-[var(--dt-border)] bg-[var(--dt-sidebar)] font-mono"
+              />
+              <button
+                type="button"
+                disabled={scanning}
+                onClick={handleScanGDriveRepos}
+                className="px-3 py-1.5 rounded-md border border-[var(--dt-border)] bg-[var(--dt-elevated)] hover:bg-[var(--dt-hover)] disabled:opacity-50 flex items-center gap-1.5 cursor-pointer shrink-0 font-medium"
+              >
+                {scanning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                <span>{scanning ? '扫描中...' : '扫描云端仓库'}</span>
+              </button>
+            </div>
+          </div>
+
+          {scannedRepos !== null && (
+            <div className="p-2.5 rounded-lg border border-[var(--dt-border)] bg-[var(--dt-sidebar)] space-y-1.5">
+              <div className="text-[11px] font-medium text-[var(--dt-muted)]">
+                {scannedRepos.length > 0
+                  ? `在云端检测到 ${scannedRepos.length} 个 DriveTree 仓库（点击卡片快速选中）：`
+                  : '该 Google Drive 目录下暂未发现包含 _git/repo.bundle 的仓库。'}
+              </div>
+              {scannedRepos.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-36 overflow-y-auto">
+                  {scannedRepos.map((repo) => {
+                    const active = gdriveSubpath.trim() === repo.subpath;
+                    return (
+                      <button
+                        key={repo.folderId + repo.subpath}
+                        type="button"
+                        onClick={() => setGdriveSubpath(repo.subpath)}
+                        className={`p-2 rounded-md border text-left transition cursor-pointer ${
+                          active
+                            ? 'border-[var(--dt-accent)] bg-[var(--dt-surface)]'
+                            : 'border-[var(--dt-border)] bg-[var(--dt-surface)]/50 hover:bg-[var(--dt-hover)]'
+                        }`}
+                      >
+                        <div className="font-semibold truncate" style={{ color: active ? 'var(--dt-drive)' : 'var(--dt-text)' }}>
+                          {repo.name}
+                        </div>
+                        <div className="text-[11px] text-[var(--dt-muted)] flex items-center justify-between gap-2 mt-0.5 font-mono">
+                          <span>Git 包: {repo.bundleSizeFormatted}</span>
+                          {repo.modifiedTime && <span>{repo.modifiedTime.slice(0, 10)}</span>}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div>
+            <label className="block font-medium mb-1">
+              云端仓库子目录名
+              <span className="text-[var(--dt-muted)] font-normal ml-1">（若上面填写的是总根目录如 GitManager，填仓库子目录名；若直接填的仓库文件夹则留空）</span>
+            </label>
+            <input
+              type="text"
+              value={gdriveSubpath}
+              onChange={(e) => setGdriveSubpath(e.target.value)}
+              placeholder="例如：MyProject（可点上方「扫描云端仓库」自动填入）"
+              className="w-full px-3 py-1.5 rounded-md border border-[var(--dt-border)] bg-[var(--dt-sidebar)] font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="block font-medium mb-1">本地保存路径（需为空目录或新建文件夹）</label>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={targetDir}
+                onChange={(e) => setTargetDir(e.target.value)}
+                placeholder={`例如：D:\\Projects\\${gdriveSubpath.trim() || 'cloned-repo'}`}
+                className="flex-1 px-3 py-1.5 rounded-md border border-[var(--dt-border)] bg-[var(--dt-sidebar)] font-mono"
+              />
+              <button
+                type="button"
+                onClick={pickTargetDir}
+                className="px-2.5 py-1.5 rounded-md border border-[var(--dt-border)] bg-[var(--dt-elevated)] hover:bg-[var(--dt-hover)] cursor-pointer"
+              >
+                <FolderOpen className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="p-2.5 rounded-lg border border-[var(--dt-border)] bg-[var(--dt-sidebar)] space-y-2">
+            {defaultDriveRepoPath && (
+              <label className="flex items-center gap-2 cursor-pointer font-medium text-[var(--dt-text)]">
+                <input
+                  type="checkbox"
+                  checked={reuseSavedCreds}
+                  onChange={(e) => setReuseSavedCreds(e.target.checked)}
+                  className="accent-blue-500"
+                />
+                <span>复用当前已绑定仓库的 Google Drive 凭据（本机快捷克隆）</span>
+              </label>
+            )}
+
+            {(!reuseSavedCreds || !defaultDriveRepoPath) && (
+              <div className="space-y-2">
+                <div className="font-medium text-[var(--dt-text)]">Google Drive 认证凭据</div>
+                <div className="space-y-1">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="gdriveCloneAuth"
+                      checked={authMode === 'custom_oauth'}
+                      onChange={() => setAuthMode('custom_oauth')}
+                    />
+                    <span>自有 Google Cloud OAuth2 Client ID & Secret（推荐）</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="gdriveCloneAuth"
+                      checked={authMode === 'default_oauth'}
+                      onChange={() => setAuthMode('default_oauth')}
+                    />
+                    <span>DVC 默认内置 OAuth</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="gdriveCloneAuth"
+                      checked={authMode === 'service_account'}
+                      onChange={() => setAuthMode('service_account')}
+                    />
+                    <span>Service Account JSON 密钥</span>
+                  </label>
+                </div>
+
+                {authMode === 'custom_oauth' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                    <input
+                      type="text"
+                      value={clientId}
+                      onChange={(e) => setClientId(e.target.value)}
+                      placeholder="OAuth Client ID (xxx.apps.googleusercontent.com)"
+                      className="px-2.5 py-1.5 rounded-md border border-[var(--dt-border)] bg-[var(--dt-surface)] font-mono"
+                    />
+                    <input
+                      type="password"
+                      value={clientSecret}
+                      onChange={(e) => setClientSecret(e.target.value)}
+                      placeholder="OAuth Client Secret"
+                      className="px-2.5 py-1.5 rounded-md border border-[var(--dt-border)] bg-[var(--dt-surface)] font-mono"
+                    />
+                  </div>
+                )}
+
+                {authMode === 'service_account' && (
+                  <div className="flex gap-2 pt-1">
+                    <input
+                      type="text"
+                      value={serviceAccountPath}
+                      onChange={(e) => setServiceAccountPath(e.target.value)}
+                      placeholder="选择 service_account.json 文件路径"
+                      className="flex-1 px-2.5 py-1.5 rounded-md border border-[var(--dt-border)] bg-[var(--dt-surface)] font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={pickSaJson}
+                      className="px-2.5 py-1.5 rounded-md border border-[var(--dt-border)] bg-[var(--dt-elevated)] hover:bg-[var(--dt-hover)] cursor-pointer"
+                    >
+                      浏览...
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <label className="flex items-center gap-2 text-[var(--dt-text)] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={pullDvc}
+              onChange={(e) => setPullDvc(e.target.checked)}
+              className="accent-blue-500"
+            />
+            <span>克隆后自动从 Google Drive 拉取 DVC 大文件（dvc pull）</span>
+          </label>
+
+          {gdriveError && (
+            <div
+              className="p-2.5 rounded-lg border text-xs"
+              style={{
+                backgroundColor: 'var(--dt-danger-bg)',
+                borderColor: 'var(--dt-danger)',
+                color: 'var(--dt-text)',
+              }}
+            >
+              {gdriveError}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-2 border-t border-[var(--dt-border)]">
+            <button
+              type="button"
+              onClick={() => setMode('menu')}
+              className="px-3 py-1.5 rounded-md border border-[var(--dt-border)] hover:bg-[var(--dt-hover)] cursor-pointer"
+            >
+              返回
+            </button>
+            <button
+              type="button"
+              disabled={scanning || !gdriveFolderInput.trim() || !targetDir.trim()}
+              onClick={handleStartGDriveClone}
+              className="px-3 py-1.5 rounded-md font-medium disabled:opacity-45 cursor-pointer"
+              style={{ backgroundColor: 'var(--dt-accent)', color: 'var(--dt-accent-fg)' }}
+            >
+              开始从 Google Drive 克隆
             </button>
           </div>
         </div>

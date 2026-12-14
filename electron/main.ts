@@ -8,6 +8,8 @@ import { loadConfig, saveConfig } from './services/store';
 import type {
   AppConfig,
   CommandResult,
+  GDriveCloneAuthOptions,
+  GDriveCloneOptions,
   GDriveRemoteConfig,
   PushFileDetail,
   PushSessionDetail,
@@ -221,6 +223,37 @@ function registerIpc() {
 
     emitProgress({ taskId, label: '克隆完成', stage: 'done', percent: 100 });
     return cloneRes;
+  });
+
+  ipcMain.handle('repo:listGDriveRepos', async (_e, options: GDriveCloneAuthOptions) => {
+    const cfg = getAppCfg();
+    return dvcService.listGDriveRepos(options, cfg.customDvcPath);
+  });
+
+  ipcMain.handle('repo:cloneFromGDrive', async (_e, options: GDriveCloneOptions): Promise<CommandResult> => {
+    const cfg = getAppCfg();
+    const taskId = `clone-gdrive-${Date.now()}`;
+    emitProgress({ taskId, label: '正在准备从 Google Drive 克隆...', stage: 'start', percent: 5 });
+
+    const res = await dvcService.cloneFromGDrive(
+      options,
+      {
+        onStage: (label, percent) => {
+          emitProgress({ taskId, label, stage: 'progress', percent });
+        },
+        onOutput: makeOutputEmitter(taskId, '从 Google Drive 克隆...'),
+      },
+      cfg.customDvcPath
+    );
+
+    emitProgress({
+      taskId,
+      label: res.code === 0 ? 'Google Drive 仓库克隆完成' : '从 Google Drive 克隆失败',
+      stage: res.code === 0 ? 'done' : 'error',
+      percent: 100,
+      message: res.stderr || res.stdout,
+    });
+    return res;
   });
 
   ipcMain.handle('repo:setOriginRemote', (_e, cwd: string, url: string) =>

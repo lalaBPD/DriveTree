@@ -1,5 +1,12 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { AppConfig, GDriveRemoteConfig, PushSessionDetail, TaskProgressEvent } from './types';
+import type {
+  AppConfig,
+  GDriveCloneAuthOptions,
+  GDriveCloneOptions,
+  GDriveRemoteConfig,
+  PushSessionDetail,
+  TaskProgressEvent,
+} from './types';
 
 const api = {
   windowControls: {
@@ -22,6 +29,10 @@ const api = {
     initRepo: (cwd: string, withDvc: boolean) => ipcRenderer.invoke('repo:init', cwd, withDvc),
     cloneRepo: (url: string, targetDir: string, pullDvc: boolean) =>
       ipcRenderer.invoke('repo:clone', url, targetDir, pullDvc),
+    listGDriveRepos: (options: GDriveCloneAuthOptions) =>
+      ipcRenderer.invoke('repo:listGDriveRepos', options),
+    cloneFromGDrive: (options: GDriveCloneOptions) =>
+      ipcRenderer.invoke('repo:cloneFromGDrive', options),
     setOriginRemote: (cwd: string, url: string) =>
       ipcRenderer.invoke('repo:setOriginRemote', cwd, url),
   },

@@ -139,6 +139,31 @@ export interface GDriveRemoteConfig {
   serviceAccountPath?: string;
 }
 
+export interface GDriveCloneAuthOptions {
+  folderInput: string;
+  subpath?: string;
+  authMode: 'custom_oauth' | 'default_oauth' | 'service_account';
+  clientId?: string;
+  clientSecret?: string;
+  serviceAccountPath?: string;
+  reuseFromRepoPath?: string;
+}
+
+export interface GDriveCloneOptions extends GDriveCloneAuthOptions {
+  targetDir: string;
+  pullDvc: boolean;
+}
+
+export interface GDriveRemoteRepoEntry {
+  name: string;
+  subpath: string;
+  folderId: string;
+  bundleFileId: string;
+  bundleSizeBytes: number;
+  bundleSizeFormatted: string;
+  modifiedTime?: string;
+}
+
 export interface PushFileDetail {
   dvcFilePath: string;
   assetPath: string;

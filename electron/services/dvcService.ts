@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import yaml from 'js-yaml';
 import {
@@ -7,9 +8,13 @@ import {
   DvcFileMeta,
   DvcInfo,
   DvcRemoteConfigInfo,
+  GDriveCloneAuthOptions,
+  GDriveCloneOptions,
   GDriveRemoteConfig,
+  GDriveRemoteRepoEntry,
 } from '../types';
 import {
+  cloneRepoFromBundle,
   createGitBundle,
   fetchAndMergeBundle,
   getAllCommitShas,
@@ -925,4 +930,539 @@ export async function getDvcMetaAtCommit(
     ...meta,
     inLocalCache: isMd5InLocalCache(cwd, meta.md5),
   };
+}
+
+interface ResolvedCloneAuth {
+  rootId: string;
+  subpath: string;
+  authMode: 'custom_oauth' | 'default_oauth' | 'service_account';
+  clientId?: string;
+  clientSecret?: string;
+  serviceAccountPath?: string;
+  pythonRemoteConfig: Record<string, string | boolean>;
+}
+
+function readRepoGDriveCredentials(repoPath: string): {
+  remoteName: string;
+  folderId: string;
+  authMode: 'custom_oauth' | 'default_oauth' | 'service_account';
+  clientId?: string;
+  clientSecret?: string;
+  serviceAccountPath?: string;
+} | null {
+  const dvcDir = path.join(repoPath, '.dvc');
+  if (!fs.existsSync(dvcDir)) return null;
+  const merged = mergeIni(path.join(dvcDir, 'config'), path.join(dvcDir, 'config.local'));
+  const defaultName = merged['core']?.['remote'];
+
+  const candidates: Array<{ name: string; kv: Record<string, string> }> = [];
+  for (const [sec, kv] of Object.entries(merged)) {
+    const remMatch = sec.match(/^['"]?remote\s+["']([^"']+)["']['"]?$/);
+    if (!remMatch) continue;
+    const url = kv['url'] ?? '';
+    if (url.startsWith('gdrive://')) {
+      candidates.push({ name: remMatch[1], kv });
+    }
+  }
+  if (candidates.length === 0) return null;
+
+  const chosen = candidates.find((c) => c.name === defaultName) || candidates[0];
+  const parsed = parseGDriveRemoteUrl(chosen.kv['url'] || '');
+  const useSa = chosen.kv['gdrive_use_service_account']?.toLowerCase() === 'true';
+  const clientId = chosen.kv['gdrive_client_id']?.trim() || undefined;
+  const clientSecret = chosen.kv['gdrive_client_secret']?.trim() || undefined;
+  const serviceAccountPath = chosen.kv['gdrive_service_account_json_file_path']?.trim() || undefined;
+
+  let authMode: 'custom_oauth' | 'default_oauth' | 'service_account' = 'default_oauth';
+  if (useSa) authMode = 'service_account';
+  else if (clientId && clientSecret) authMode = 'custom_oauth';
+
+  return {
+    remoteName: chosen.name,
+    folderId: parsed.folderId,
+    authMode,
+    clientId,
+    clientSecret,
+    serviceAccountPath,
+  };
+}
+
+function resolveCloneAuthConfig(options: GDriveCloneAuthOptions): ResolvedCloneAuth {
+  const reused = options.reuseFromRepoPath?.trim()
+    ? readRepoGDriveCredentials(options.reuseFromRepoPath.trim())
+    : null;
+
+  const rootId = extractGDriveFolderId(options.folderInput || '') || reused?.folderId || '';
+  const subpath = normalizeGDriveSubpath(options.subpath || '');
+
+  const authMode = reused ? reused.authMode : options.authMode;
+  const clientId = (reused ? reused.clientId : options.clientId)?.trim() || undefined;
+  const clientSecret = (reused ? reused.clientSecret : options.clientSecret)?.trim() || undefined;
+  const serviceAccountPath = (reused ? reused.serviceAccountPath : options.serviceAccountPath)?.trim() || undefined;
+
+  const pythonRemoteConfig: Record<string, string | boolean> = {
+    url: rootId ? `gdrive://${rootId}` : '',
+    gdrive_acknowledge_abuse: true,
+  };
+
+  if (authMode === 'service_account') {
+    pythonRemoteConfig.gdrive_use_service_account = true;
+    if (serviceAccountPath) {
+      pythonRemoteConfig.gdrive_service_account_json_file_path = serviceAccountPath;
+    }
+  } else if (authMode === 'custom_oauth') {
+    if (clientId) pythonRemoteConfig.gdrive_client_id = clientId;
+    if (clientSecret) pythonRemoteConfig.gdrive_client_secret = clientSecret;
+  }
+
+  return {
+    rootId,
+    subpath,
+    authMode,
+    clientId,
+    clientSecret,
+    serviceAccountPath,
+    pythonRemoteConfig,
+  };
+}
+
+export async function applyGDriveLocalCredentials(
+  cwd: string,
+  targetRemoteUrl: string,
+  auth: {
+    authMode: 'custom_oauth' | 'default_oauth' | 'service_account';
+    clientId?: string;
+    clientSecret?: string;
+    serviceAccountPath?: string;
+  },
+  customDvcPath?: string
+): Promise<CommandResult> {
+  const parsedTarget = parseGDriveRemoteUrl(targetRemoteUrl);
+  const dvcDir = path.join(cwd, '.dvc');
+  if (!fs.existsSync(dvcDir)) {
+    return configureGDriveRemote(
+      cwd,
+      {
+        remoteName: 'mygdrive',
+        folderInput: parsedTarget.folderId,
+        subpath: parsedTarget.subpath,
+        authMode: auth.authMode,
+        clientId: auth.clientId,
+        clientSecret: auth.clientSecret,
+        serviceAccountPath: auth.serviceAccountPath,
+      },
+      undefined,
+      customDvcPath
+    );
+  }
+
+  const baseConfigPath = path.join(dvcDir, 'config');
+  const parsedBase = fs.existsSync(baseConfigPath)
+    ? parseIniSections(fs.readFileSync(baseConfigPath, 'utf-8'))
+    : {};
+  let remoteName = parsedBase['core']?.['remote'] || '';
+  let baseRemoteUrl = '';
+
+  const baseRemotes: Array<{ name: string; url: string }> = [];
+  for (const [sec, kv] of Object.entries(parsedBase)) {
+    const m = sec.match(/^['"]?remote\s+["']([^"']+)["']['"]?$/);
+    if (m) {
+      baseRemotes.push({ name: m[1], url: kv['url'] || '' });
+    }
+  }
+
+  if (!remoteName && baseRemotes.length > 0) {
+    const gdriveOne = baseRemotes.find((r) => r.url.startsWith('gdrive://')) || baseRemotes[0];
+    remoteName = gdriveOne.name;
+  }
+  if (!remoteName) {
+    remoteName = 'mygdrive';
+  }
+  baseRemoteUrl = baseRemotes.find((r) => r.name === remoteName)?.url || '';
+
+  if (baseRemotes.length === 0) {
+    const addRes = await dvc(cwd, ['remote', 'add', '--local', '-d', '-f', remoteName, targetRemoteUrl], undefined, customDvcPath);
+    if (addRes.code !== 0) return addRes;
+  } else if (baseRemoteUrl.replace(/\/+$/, '') !== targetRemoteUrl.replace(/\/+$/, '')) {
+    const urlRes = await dvc(cwd, ['remote', 'modify', '--local', remoteName, 'url', targetRemoteUrl], undefined, customDvcPath);
+    if (urlRes.code !== 0) return urlRes;
+  }
+
+  await dvc(cwd, ['remote', 'modify', '--local', remoteName, 'gdrive_acknowledge_abuse', 'true'], undefined, customDvcPath);
+
+  if (auth.authMode === 'service_account') {
+    const res = await dvc(
+      cwd,
+      ['remote', 'modify', '--local', remoteName, 'gdrive_use_service_account', 'true'],
+      undefined,
+      customDvcPath
+    );
+    if (res.code !== 0) return res;
+    if (auth.serviceAccountPath?.trim()) {
+      const saRes = await dvc(
+        cwd,
+        ['remote', 'modify', '--local', remoteName, 'gdrive_service_account_json_file_path', auth.serviceAccountPath.trim()],
+        undefined,
+        customDvcPath
+      );
+      if (saRes.code !== 0) return saRes;
+    }
+  } else {
+    await dvc(cwd, ['remote', 'modify', '--local', remoteName, '-u', 'gdrive_use_service_account'], undefined, customDvcPath);
+    if (auth.authMode === 'custom_oauth') {
+      if (auth.clientId?.trim()) {
+        const idRes = await dvc(
+          cwd,
+          ['remote', 'modify', '--local', remoteName, 'gdrive_client_id', auth.clientId.trim()],
+          undefined,
+          customDvcPath
+        );
+        if (idRes.code !== 0) return idRes;
+      }
+      if (auth.clientSecret?.trim()) {
+        const secRes = await dvc(
+          cwd,
+          ['remote', 'modify', '--local', remoteName, 'gdrive_client_secret', auth.clientSecret.trim()],
+          undefined,
+          customDvcPath
+        );
+        if (secRes.code !== 0) return secRes;
+      }
+    } else {
+      await dvc(cwd, ['remote', 'modify', '--local', remoteName, '-u', 'gdrive_client_id'], undefined, customDvcPath);
+      await dvc(cwd, ['remote', 'modify', '--local', remoteName, '-u', 'gdrive_client_secret'], undefined, customDvcPath);
+    }
+  }
+
+  return { code: 0, stdout: `已写入本地 Google Drive 凭据 (${remoteName})`, stderr: '' };
+}
+
+const GDRIVE_LIST_REPOS_PY = `
+import json
+import os
+from dvc_gdrive import GDriveFileSystem as DvcGDriveFS
+
+cfg = json.loads(os.environ["DRIVETREE_GDRIVE_CFG"])
+root_id = cfg["root_id"]
+rcfg = cfg["remote_config"]
+
+dvc_fs = DvcGDriveFS(**rcfg)
+client = dvc_fs.fs.client
+repos = []
+
+def find_bundle(folder_id):
+    git_dirs = client.ListFile({
+        "q": f"'{folder_id}' in parents and title = '_git' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+    }).GetList()
+    if not git_dirs:
+        return None
+    git_id = git_dirs[0]["id"]
+    bundles = client.ListFile({
+        "q": f"'{git_id}' in parents and title = 'repo.bundle' and trashed = false"
+    }).GetList()
+    if not bundles:
+        return None
+    return bundles[0]
+
+root_bundle = find_bundle(root_id)
+if root_bundle:
+    repos.append({
+        "name": "(根目录直存仓库)",
+        "subpath": "",
+        "folderId": root_id,
+        "bundleFileId": root_bundle["id"],
+        "bundleSizeBytes": int(root_bundle.get("fileSize") or 0),
+        "modifiedTime": root_bundle.get("modifiedDate") or ""
+    })
+
+subfolders = client.ListFile({
+    "q": f"'{root_id}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+}).GetList()
+
+for folder in sorted(subfolders, key=lambda x: (x.get("title") or "").lower()):
+    title = folder.get("title") or ""
+    if not title or title in ("_git", "files"):
+        continue
+    bundle = find_bundle(folder["id"])
+    if bundle:
+        repos.append({
+            "name": title,
+            "subpath": title,
+            "folderId": folder["id"],
+            "bundleFileId": bundle["id"],
+            "bundleSizeBytes": int(bundle.get("fileSize") or 0),
+            "modifiedTime": bundle.get("modifiedDate") or ""
+        })
+
+print(json.dumps({"repos": repos}, ensure_ascii=False))
+`.trim();
+
+const GDRIVE_CLONE_DOWNLOAD_PY = `
+import json
+import os
+import sys
+from dvc_gdrive import GDriveFileSystem as DvcGDriveFS
+
+dest_path = sys.argv[1]
+cfg = json.loads(os.environ["DRIVETREE_GDRIVE_CFG"])
+root_id = cfg["root_id"]
+subpath = cfg.get("subpath", "").strip("/")
+rcfg = cfg["remote_config"]
+
+dvc_fs = DvcGDriveFS(**rcfg)
+client = dvc_fs.fs.client
+
+curr_id = root_id
+if subpath:
+    for seg in [p for p in subpath.split("/") if p]:
+        matches = client.ListFile({
+            "q": f"'{curr_id}' in parents and title = '{seg}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+        }).GetList()
+        if not matches:
+            raise FileNotFoundError(f"在 Google Drive 目标路径中未找到子目录 '{seg}'。")
+        curr_id = matches[0]["id"]
+
+git_dirs = client.ListFile({
+    "q": f"'{curr_id}' in parents and title = '_git' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+}).GetList()
+if not git_dirs:
+    raise FileNotFoundError("未找到 _git 目录：该 Google Drive 文件夹尚未通过 DriveTree 纯云端模式推送 Git 历史。")
+git_dir_id = git_dirs[0]["id"]
+
+bundles = client.ListFile({
+    "q": f"'{git_dir_id}' in parents and title = 'repo.bundle' and trashed = false"
+}).GetList()
+if not bundles:
+    raise FileNotFoundError("未找到 _git/repo.bundle 文件：请先在源仓库执行一次「推送」以生成 Git 仓库包。")
+
+bundle_meta = bundles[0]
+item = client.CreateFile({"id": bundle_meta["id"]})
+item.GetContentFile(dest_path)
+
+remote_url = f"gdrive://{root_id}/{subpath}" if subpath else f"gdrive://{root_id}"
+print(json.dumps({
+    "fileId": bundle_meta["id"],
+    "remotePath": f"{remote_url}/_git/repo.bundle",
+    "sizeBytes": int(bundle_meta.get("fileSize") or os.path.getsize(dest_path)),
+    "modifiedTime": bundle_meta.get("modifiedDate") or ""
+}, ensure_ascii=False))
+`.trim();
+
+export async function listGDriveRepos(
+  options: GDriveCloneAuthOptions,
+  customDvcPath?: string
+): Promise<{ ok: boolean; repos: GDriveRemoteRepoEntry[]; error?: string }> {
+  const resolved = resolveCloneAuthConfig(options);
+  if (!resolved.rootId) {
+    return { ok: false, repos: [], error: '请输入有效的 Google Drive Folder ID 或链接。' };
+  }
+  if (resolved.authMode === 'custom_oauth' && (!resolved.clientId || !resolved.clientSecret)) {
+    return {
+      ok: false,
+      repos: [],
+      error: '使用自有 OAuth2 模式扫描云端时，请填写完整的 Client ID 和 Client Secret。',
+    };
+  }
+  if (resolved.authMode === 'service_account' && !resolved.serviceAccountPath) {
+    return {
+      ok: false,
+      repos: [],
+      error: '使用 Service Account 模式时，请选择有效的 JSON 密钥文件路径。',
+    };
+  }
+
+  const pyExe = await resolvePythonForDvc(customDvcPath);
+  const res = await runCommand(pyExe, ['-u', '-c', GDRIVE_LIST_REPOS_PY], {
+    env: {
+      DRIVETREE_GDRIVE_CFG: JSON.stringify({
+        root_id: resolved.rootId,
+        remote_config: resolved.pythonRemoteConfig,
+      }),
+    },
+    timeoutMs: 60000,
+  });
+
+  if (res.code !== 0) {
+    return {
+      ok: false,
+      repos: [],
+      error: res.stderr.trim() || res.stdout.trim() || '扫描 Google Drive 仓库失败。',
+    };
+  }
+
+  const jsonLine = res.stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .reverse()
+    .find((l) => l.startsWith('{'));
+  if (!jsonLine) {
+    return { ok: true, repos: [] };
+  }
+
+  try {
+    const parsed = JSON.parse(jsonLine) as {
+      repos?: Array<{
+        name: string;
+        subpath: string;
+        folderId: string;
+        bundleFileId: string;
+        bundleSizeBytes: number;
+        modifiedTime?: string;
+      }>;
+    };
+    const repos: GDriveRemoteRepoEntry[] = (parsed.repos || []).map((r) => ({
+      name: r.name,
+      subpath: r.subpath,
+      folderId: r.folderId,
+      bundleFileId: r.bundleFileId,
+      bundleSizeBytes: Number(r.bundleSizeBytes || 0),
+      bundleSizeFormatted: formatBytes(Number(r.bundleSizeBytes || 0)),
+      modifiedTime: r.modifiedTime,
+    }));
+    return { ok: true, repos };
+  } catch (err) {
+    return {
+      ok: false,
+      repos: [],
+      error: `解析云端仓库列表失败: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+export async function cloneFromGDrive(
+  options: GDriveCloneOptions,
+  callbacks?: {
+    onStage?: (label: string, percent: number) => void;
+    onOutput?: (chunk: string) => void;
+  },
+  customDvcPath?: string
+): Promise<CommandResult> {
+  const targetDir = options.targetDir.trim();
+  if (!targetDir) {
+    return { code: 1, stdout: '', stderr: '请选择或输入本地保存路径。' };
+  }
+
+  if (fs.existsSync(targetDir)) {
+    const stat = fs.statSync(targetDir);
+    if (!stat.isDirectory()) {
+      return { code: 1, stdout: '', stderr: '目标路径已存在且不是文件夹，请更换保存路径。' };
+    }
+    if (fs.readdirSync(targetDir).length > 0) {
+      return {
+        code: 1,
+        stdout: '',
+        stderr: '目标目录已存在且不为空，请选择空目录或输入新的子文件夹路径。',
+      };
+    }
+  }
+
+  const resolved = resolveCloneAuthConfig(options);
+  if (!resolved.rootId) {
+    return { code: 1, stdout: '', stderr: '请输入有效的 Google Drive Folder ID 或链接。' };
+  }
+  if (resolved.authMode === 'custom_oauth' && (!resolved.clientId || !resolved.clientSecret)) {
+    return {
+      code: 1,
+      stdout: '',
+      stderr: '使用自有 OAuth2 模式克隆时，请填写完整的 Client ID 和 Client Secret。',
+    };
+  }
+  if (resolved.authMode === 'service_account' && !resolved.serviceAccountPath) {
+    return {
+      code: 1,
+      stdout: '',
+      stderr: '使用 Service Account 模式时，请选择有效的 JSON 密钥文件路径。',
+    };
+  }
+
+  const tmpBundlePath = path.join(os.tmpdir(), `drivetree-clone-${Date.now()}.bundle`);
+  try {
+    callbacks?.onStage?.('正在从 Google Drive 下载 Git 仓库包 (_git/repo.bundle)...', 15);
+    callbacks?.onOutput?.('正在连接 Google Drive 下载 _git/repo.bundle...\n');
+
+    const pyExe = await resolvePythonForDvc(customDvcPath);
+    const dlRes = await runCommand(pyExe, ['-u', '-c', GDRIVE_CLONE_DOWNLOAD_PY, tmpBundlePath], {
+      onOutput: callbacks?.onOutput,
+      env: {
+        DRIVETREE_GDRIVE_CFG: JSON.stringify({
+          root_id: resolved.rootId,
+          subpath: resolved.subpath,
+          remote_config: resolved.pythonRemoteConfig,
+        }),
+      },
+    });
+    if (dlRes.code !== 0) {
+      return dlRes;
+    }
+
+    let bundleInfo: { fileId?: string; remotePath?: string; sizeBytes?: number } = {};
+    const lastJsonLine = dlRes.stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .reverse()
+      .find((l) => l.startsWith('{'));
+    if (lastJsonLine) {
+      try {
+        bundleInfo = JSON.parse(lastJsonLine) as typeof bundleInfo;
+      } catch {
+        // ignore
+      }
+    }
+
+    callbacks?.onStage?.('正在还原 Git 历史、代码与分支...', 45);
+    const cloneRes = await cloneRepoFromBundle(tmpBundlePath, targetDir, callbacks?.onOutput);
+    if (cloneRes.code !== 0) {
+      return cloneRes;
+    }
+
+    const allShas = await getAllCommitShas(targetDir);
+    const targetRemoteUrl = buildGDriveRemoteUrl(resolved.rootId, resolved.subpath);
+    writeDriveSyncState(targetDir, {
+      remoteUrl: bundleInfo.remotePath || `${targetRemoteUrl}/_git/repo.bundle`,
+      bundleFileId: bundleInfo.fileId,
+      bundleSizeBytes: bundleInfo.sizeBytes,
+      syncedAt: new Date().toISOString(),
+      syncedShas: allShas,
+    });
+
+    callbacks?.onStage?.('正在绑定 Google Drive 凭据并安装 DVC 钩子...', 65);
+    const credRes = await applyGDriveLocalCredentials(
+      targetDir,
+      targetRemoteUrl,
+      {
+        authMode: resolved.authMode,
+        clientId: resolved.clientId,
+        clientSecret: resolved.clientSecret,
+        serviceAccountPath: resolved.serviceAccountPath,
+      },
+      customDvcPath
+    );
+    if (credRes.code !== 0) {
+      return credRes;
+    }
+
+    await installDvcHooks(targetDir, undefined, customDvcPath).catch(() => undefined);
+
+    if (options.pullDvc && fs.existsSync(path.join(targetDir, '.dvc'))) {
+      callbacks?.onStage?.('正在从 Google Drive 拉取 DVC 大文件...', 80);
+      const pullRes = await dvcPull(targetDir, undefined, callbacks?.onOutput, customDvcPath);
+      if (pullRes.code !== 0) {
+        return {
+          code: pullRes.code,
+          stdout: pullRes.stdout,
+          stderr: pullRes.stderr || 'Git 仓库已从 Google Drive 克隆成功，但 DVC 大文件拉取失败（可在右侧栏稍后点「拉取」重试）。',
+        };
+      }
+    }
+
+    return {
+      code: 0,
+      stdout: '已成功从 Google Drive 克隆 Git 仓库并同步 DVC 资产。',
+      stderr: '',
+    };
+  } finally {
+    if (fs.existsSync(tmpBundlePath)) {
+      fs.rmSync(tmpBundlePath, { force: true });
+    }
+  }
 }

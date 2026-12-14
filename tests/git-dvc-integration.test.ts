@@ -311,3 +311,128 @@ test('createGitBundle + writeDriveSyncState marks commits as Drive 已推送 and
     fs.rmSync(baseTmp, { recursive: true, force: true });
   }
 });
+
+test('cloneRepoFromBundle restores multi-branch history, legacy --all bundles, keeps remotes empty, and rejects non-empty dirs', async () => {
+  const baseTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'drivetree-clone-bundle-'));
+  const srcRepo = path.join(baseTmp, 'src');
+  const modernClone = path.join(baseTmp, 'modern-clone');
+  const legacyClone = path.join(baseTmp, 'legacy-clone');
+  const nonEmptyDir = path.join(baseTmp, 'non-empty');
+  const modernBundle = path.join(baseTmp, 'modern.bundle');
+  const legacyBundle = path.join(baseTmp, 'legacy.bundle');
+
+  try {
+    await gitService.initRepo(srcRepo);
+    await runCommand('git', ['config', 'user.name', 'DriveTree Test'], { cwd: srcRepo });
+    await runCommand('git', ['config', 'user.email', 'test@drivetree.local'], { cwd: srcRepo });
+    fs.writeFileSync(path.join(srcRepo, 'main.txt'), 'main v1\n');
+    await gitService.stageFiles(srcRepo, ['main.txt']);
+    await gitService.commitChanges(srcRepo, 'initial main');
+
+    const brRes = await gitService.createBranch(srcRepo, 'feat/demo');
+    assert.equal(brRes.code, 0, brRes.stderr);
+    fs.writeFileSync(path.join(srcRepo, 'feat.txt'), 'feature work\n');
+    await gitService.stageFiles(srcRepo, ['feat.txt']);
+    await gitService.commitChanges(srcRepo, 'feature commit');
+
+    await gitService.checkoutTarget(srcRepo, 'main');
+
+    // Modern bundle created with `HEAD --all`
+    const mRes = await gitService.createGitBundle(srcRepo, modernBundle);
+    assert.equal(mRes.code, 0, mRes.stderr);
+
+    // Legacy bundle created with `--all` only (no explicit HEAD ref)
+    const lRes = await runCommand('git', ['bundle', 'create', legacyBundle, '--all'], { cwd: srcRepo });
+    assert.equal(lRes.code, 0, lRes.stderr);
+
+    // Non-empty directory guard
+    fs.mkdirSync(nonEmptyDir, { recursive: true });
+    fs.writeFileSync(path.join(nonEmptyDir, 'existing.txt'), 'keep me');
+    const badClone = await gitService.cloneRepoFromBundle(modernBundle, nonEmptyDir);
+    assert.notEqual(badClone.code, 0);
+
+    // Clone modern bundle
+    const okModern = await gitService.cloneRepoFromBundle(modernBundle, modernClone);
+    assert.equal(okModern.code, 0, okModern.stderr);
+    assert.equal(fs.readFileSync(path.join(modernClone, 'main.txt'), 'utf-8').trim(), 'main v1');
+
+    const summaryModern = await gitService.getRepoSummary(modernClone);
+    assert.equal(summaryModern.remotes.length, 0);
+    assert.ok(summaryModern.branches.some((b) => b.name === 'main'));
+    assert.ok(summaryModern.branches.some((b) => b.name === 'feat/demo'));
+
+    const statusModern = await gitService.getWorkingStatus(modernClone);
+    assert.equal(statusModern.staged.length, 0);
+    assert.equal(statusModern.unstaged.length, 0);
+
+    // Clone legacy bundle without HEAD ref
+    const okLegacy = await gitService.cloneRepoFromBundle(legacyBundle, legacyClone);
+    assert.equal(okLegacy.code, 0, okLegacy.stderr);
+    assert.equal(fs.readFileSync(path.join(legacyClone, 'main.txt'), 'utf-8').trim(), 'main v1');
+    const summaryLegacy = await gitService.getRepoSummary(legacyClone);
+    assert.equal(summaryLegacy.remotes.length, 0);
+    assert.ok(summaryLegacy.branches.some((b) => b.name === 'main'));
+    assert.ok(summaryLegacy.branches.some((b) => b.name === 'feat/demo'));
+  } finally {
+    fs.rmSync(baseTmp, { recursive: true, force: true });
+  }
+});
+
+test('applyGDriveLocalCredentials writes .dvc/config.local without modifying tracked .dvc/config', async () => {
+  const baseTmp = fs.realpathSync.native(
+    fs.mkdtempSync(path.join(os.tmpdir(), 'drivetree-apply-cred-'))
+  );
+  const srcRepo = path.join(baseTmp, 'src');
+  const clonedRepo = path.join(baseTmp, 'cloned');
+  const bundlePath = path.join(baseTmp, 'repo.bundle');
+
+  try {
+    await gitService.initRepo(srcRepo);
+    await runCommand('git', ['config', 'user.name', 'DriveTree Test'], { cwd: srcRepo });
+    await runCommand('git', ['config', 'user.email', 'test@drivetree.local'], { cwd: srcRepo });
+
+    const cfgRes = await dvcService.configureGDriveRemote(srcRepo, {
+      remoteName: 'mygdrive',
+      folderInput: '1AbCdEfGhIjKlMnOpQrStUvWxYz012345',
+      subpath: 'SampleProject',
+      authMode: 'custom_oauth',
+      clientId: 'orig-client.apps.googleusercontent.com',
+      clientSecret: 'orig-secret-placeholder',
+    });
+    assert.equal(cfgRes.code, 0, cfgRes.stderr);
+
+    await gitService.stageFiles(srcRepo, ['.dvc/.gitignore', '.dvc/config']);
+    await gitService.commitChanges(srcRepo, 'add dvc config');
+
+    const bundleRes = await gitService.createGitBundle(srcRepo, bundlePath);
+    assert.equal(bundleRes.code, 0, bundleRes.stderr);
+
+    const cloneRes = await gitService.cloneRepoFromBundle(bundlePath, clonedRepo);
+    assert.equal(cloneRes.code, 0, cloneRes.stderr);
+
+    const beforeCfg = fs.readFileSync(path.join(clonedRepo, '.dvc', 'config'), 'utf-8');
+    const credRes = await dvcService.applyGDriveLocalCredentials(
+      clonedRepo,
+      'gdrive://1AbCdEfGhIjKlMnOpQrStUvWxYz012345/SampleProject',
+      {
+        authMode: 'custom_oauth',
+        clientId: 'cloned-client.apps.googleusercontent.com',
+        clientSecret: 'cloned-secret-placeholder',
+      }
+    );
+    assert.equal(credRes.code, 0, credRes.stderr);
+
+    const afterCfg = fs.readFileSync(path.join(clonedRepo, '.dvc', 'config'), 'utf-8');
+    assert.equal(afterCfg, beforeCfg);
+
+    const localText = fs.readFileSync(path.join(clonedRepo, '.dvc', 'config.local'), 'utf-8');
+    assert.ok(localText.includes('cloned-client.apps.googleusercontent.com'));
+
+    // .dvc/config.local is gitignored so working tree must stay clean
+    const status = await gitService.getWorkingStatus(clonedRepo);
+    assert.equal(status.staged.length, 0);
+    assert.equal(status.unstaged.length, 0);
+  } finally {
+    fs.rmSync(baseTmp, { recursive: true, force: true });
+  }
+});
