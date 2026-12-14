@@ -18,6 +18,7 @@ export interface DvcExecutable {
 }
 
 let cachedDvcExec: DvcExecutable | null = null;
+let cachedGitExec: string | null = null;
 
 export function runCommand(
   exe: string,
@@ -92,6 +93,46 @@ export function runCommand(
 
 export function clearDvcCache(): void {
   cachedDvcExec = null;
+}
+
+export async function resolveGitCommand(): Promise<string> {
+  if (cachedGitExec) {
+    return cachedGitExec;
+  }
+
+  try {
+    const whichCmd = process.platform === 'win32' ? 'where' : 'which';
+    const res = await runCommand(whichCmd, ['git'], { timeoutMs: 4000 });
+    if (res.code === 0) {
+      const firstLine = res.stdout.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+      if (firstLine && fs.existsSync(firstLine)) {
+        cachedGitExec = firstLine;
+        return cachedGitExec;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  if (process.platform === 'win32') {
+    const candidates = [
+      'C:\\Program Files\\Git\\cmd\\git.exe',
+      'C:\\Program Files (x86)\\Git\\cmd\\git.exe',
+      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'Git', 'cmd', 'git.exe') : '',
+      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'UGit', 'resources', 'app', 'git', 'cmd', 'git.exe') : '',
+      'C:\\Program Files\\UGit\\resources\\app\\git\\cmd\\git.exe',
+      process.env.USERPROFILE ? path.join(process.env.USERPROFILE, 'scoop', 'shims', 'git.exe') : '',
+    ].filter(Boolean);
+
+    for (const cand of candidates) {
+      if (fs.existsSync(cand)) {
+        cachedGitExec = cand;
+        return cachedGitExec;
+      }
+    }
+  }
+
+  return 'git';
 }
 
 export async function resolveDvcCommand(customDvcPath?: string): Promise<DvcExecutable> {

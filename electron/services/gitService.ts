@@ -10,17 +10,24 @@ import {
   RepoSummary,
   WorkingFileItem,
 } from '../types';
-import { formatBytes, runCommand } from './runner';
+import { formatBytes, resolveGitCommand, runCommand } from './runner';
 
 const GIT_BASE = ['-c', 'core.quotepath=false', '-c', 'i18n.logOutputEncoding=utf-8'];
 
-function git(cwd: string | undefined, args: string[], onOutput?: (chunk: string) => void): Promise<CommandResult> {
-  return runCommand('git', [...GIT_BASE, ...args], { cwd, onOutput });
+export function ensureDirExists(dirPath: string): void {
+  if (!dirPath || fs.existsSync(dirPath)) return;
+  fs.mkdirSync(dirPath, { recursive: true });
+}
+
+async function git(cwd: string | undefined, args: string[], onOutput?: (chunk: string) => void): Promise<CommandResult> {
+  const gitExe = await resolveGitCommand();
+  return runCommand(gitExe, [...GIT_BASE, ...args], { cwd, onOutput });
 }
 
 export async function getGitVersion(): Promise<string | null> {
   try {
-    const res = await runCommand('git', ['--version'], { timeoutMs: 5000 });
+    const gitExe = await resolveGitCommand();
+    const res = await runCommand(gitExe, ['--version'], { timeoutMs: 5000 });
     if (res.code === 0) {
       return res.stdout.trim().replace(/^git version\s*/i, '');
     }
@@ -157,7 +164,7 @@ export function readDriveSyncState(cwd: string): DriveSyncState {
 
 export function writeDriveSyncState(cwd: string, data: DriveSyncState): void {
   const statePath = path.join(cwd, '.git', 'drivetree-drive-sync.json');
-  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  ensureDirExists(path.dirname(statePath));
   fs.writeFileSync(statePath, JSON.stringify(data, null, 2), 'utf-8');
 }
 
@@ -193,7 +200,7 @@ export async function getAllCommitSummaries(
 }
 
 export async function createGitBundle(cwd: string, bundlePath: string): Promise<CommandResult> {
-  fs.mkdirSync(path.dirname(bundlePath), { recursive: true });
+  ensureDirExists(path.dirname(bundlePath));
   if (fs.existsSync(bundlePath)) fs.rmSync(bundlePath, { force: true });
   return git(cwd, ['bundle', 'create', bundlePath, 'HEAD', '--all']);
 }
@@ -580,7 +587,7 @@ export async function pushRemote(cwd: string, onOutput?: (chunk: string) => void
 }
 
 export async function initRepo(cwd: string): Promise<CommandResult> {
-  fs.mkdirSync(cwd, { recursive: true });
+  ensureDirExists(cwd);
   return git(cwd, ['init', '-b', 'main']);
 }
 
@@ -590,7 +597,7 @@ export async function cloneRepo(
   onOutput?: (chunk: string) => void
 ): Promise<CommandResult> {
   const parent = path.dirname(targetDir);
-  fs.mkdirSync(parent, { recursive: true });
+  ensureDirExists(parent);
   return git(parent, ['clone', url, targetDir], onOutput);
 }
 
@@ -610,7 +617,7 @@ export async function cloneRepoFromBundle(
   }
 
   const parent = path.dirname(targetDir);
-  fs.mkdirSync(parent, { recursive: true });
+  ensureDirExists(parent);
 
   const cloneRes = await git(parent, ['clone', bundlePath, targetDir], onOutput);
   if (cloneRes.code !== 0) return cloneRes;

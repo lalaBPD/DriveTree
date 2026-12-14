@@ -436,3 +436,17 @@ test('applyGDriveLocalCredentials writes .dvc/config.local without modifying tra
     fs.rmSync(baseTmp, { recursive: true, force: true });
   }
 });
+
+test('ensureDirExists safely handles drive roots without EPERM and creates nested directories', () => {
+  const driveRoot = path.parse(os.tmpdir()).root;
+  assert.doesNotThrow(() => gitService.ensureDirExists(driveRoot));
+
+  const baseTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'drivetree-mkdir-'));
+  try {
+    const nested = path.join(baseTmp, 'a', 'b', 'c');
+    gitService.ensureDirExists(nested);
+    assert.equal(fs.existsSync(nested), true);
+  } finally {
+    fs.rmSync(baseTmp, { recursive: true, force: true });
+  }
+});

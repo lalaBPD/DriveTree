@@ -81,7 +81,10 @@ export default function App() {
     });
 
     const unsubProgress = window.drivetree.onTaskProgress((ev) => {
-      setProgress(ev);
+      setProgress((prev) => ({
+        ...ev,
+        percent: ev.percent ?? (prev && prev.taskId === ev.taskId ? prev.percent : undefined),
+      }));
       if (ev.message) {
         setLogs((prev) => [...prev.slice(-200), `[${ev.label}] ${ev.message}`]);
       } else {
@@ -437,6 +440,10 @@ export default function App() {
                 showToast('仓库初始化完成');
                 await openRepoTab(dir);
               }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              setLogs((prev) => [...prev.slice(-200), `[初始化异常] ${msg}`]);
+              showToast(msg, true);
             } finally {
               setBusy(false);
             }
@@ -451,6 +458,10 @@ export default function App() {
                 showToast('克隆完成');
                 await openRepoTab(targetDir);
               }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              setLogs((prev) => [...prev.slice(-200), `[克隆异常] ${msg}`]);
+              showToast(msg, true);
             } finally {
               setBusy(false);
             }
@@ -465,6 +476,10 @@ export default function App() {
                 showToast('已从 Google Drive 克隆并同步完成');
                 await openRepoTab(options.targetDir);
               }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              setLogs((prev) => [...prev.slice(-200), `[Google Drive 克隆异常] ${msg}`]);
+              showToast(msg, true);
             } finally {
               setBusy(false);
             }

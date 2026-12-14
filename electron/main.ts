@@ -53,6 +53,28 @@ function makeOutputEmitter(taskId: string, label: string) {
   };
 }
 
+async function runTrackedIpcTask(
+  taskId: string,
+  errorLabel: string,
+  fn: () => Promise<CommandResult>,
+  onError?: (msg: string) => void
+): Promise<CommandResult> {
+  try {
+    return await fn();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    onError?.(msg);
+    emitProgress({
+      taskId,
+      label: errorLabel,
+      stage: 'error',
+      percent: 100,
+      message: msg,
+    });
+    return { code: 1, stdout: '', stderr: msg };
+  }
+}
+
 function getAppCfg(): AppConfig {
   return loadConfig(app.getPath('userData'));
 }
@@ -170,59 +192,63 @@ function registerIpc() {
   ipcMain.handle('repo:init', async (_e, cwd: string, withDvc: boolean): Promise<CommandResult> => {
     const cfg = getAppCfg();
     const taskId = `init-${Date.now()}`;
-    emitProgress({ taskId, label: '正在初始化 Git 仓库...', stage: 'start' });
-    const gitRes = await gitService.initRepo(cwd);
-    if (gitRes.code !== 0) {
-      emitProgress({ taskId, label: 'Git 初始化失败', stage: 'error', message: gitRes.stderr });
+    return runTrackedIpcTask(taskId, '仓库初始化异常', async () => {
+      emitProgress({ taskId, label: '正在初始化 Git 仓库...', stage: 'start' });
+      const gitRes = await gitService.initRepo(cwd);
+      if (gitRes.code !== 0) {
+        emitProgress({ taskId, label: 'Git 初始化失败', stage: 'error', percent: 100, message: gitRes.stderr });
+        return gitRes;
+      }
+      if (withDvc) {
+        emitProgress({ taskId, label: '正在初始化 DVC 与 Git 自动钩子...', stage: 'progress', percent: 50 });
+        const dvcRes = await dvcService.initDvc(cwd, makeOutputEmitter(taskId, 'DVC 初始化'), cfg.customDvcPath);
+        emitProgress({
+          taskId,
+          label: dvcRes.code === 0 ? '仓库初始化完成' : 'DVC 初始化失败',
+          stage: dvcRes.code === 0 ? 'done' : 'error',
+          percent: 100,
+          message: dvcRes.stderr || dvcRes.stdout,
+        });
+        return dvcRes;
+      }
+      emitProgress({ taskId, label: 'Git 仓库初始化完成', stage: 'done', percent: 100 });
       return gitRes;
-    }
-    if (withDvc) {
-      emitProgress({ taskId, label: '正在初始化 DVC 与 Git 自动钩子...', stage: 'progress', percent: 50 });
-      const dvcRes = await dvcService.initDvc(cwd, makeOutputEmitter(taskId, 'DVC 初始化'), cfg.customDvcPath);
-      emitProgress({
-        taskId,
-        label: dvcRes.code === 0 ? '仓库初始化完成' : 'DVC 初始化失败',
-        stage: dvcRes.code === 0 ? 'done' : 'error',
-        percent: 100,
-        message: dvcRes.stderr || dvcRes.stdout,
-      });
-      return dvcRes;
-    }
-    emitProgress({ taskId, label: 'Git 仓库初始化完成', stage: 'done', percent: 100 });
-    return gitRes;
+    });
   });
 
   ipcMain.handle('repo:clone', async (_e, url: string, targetDir: string, pullDvc: boolean): Promise<CommandResult> => {
     const cfg = getAppCfg();
     const taskId = `clone-${Date.now()}`;
-    emitProgress({ taskId, label: '正在克隆 Git 仓库...', stage: 'start' });
-    const cloneRes = await gitService.cloneRepo(url, targetDir, makeOutputEmitter(taskId, '正在克隆仓库...'));
-    if (cloneRes.code !== 0) {
-      emitProgress({ taskId, label: '克隆失败', stage: 'error', message: cloneRes.stderr });
+    return runTrackedIpcTask(taskId, '克隆异常', async () => {
+      emitProgress({ taskId, label: '正在克隆 Git 仓库...', stage: 'start' });
+      const cloneRes = await gitService.cloneRepo(url, targetDir, makeOutputEmitter(taskId, '正在克隆仓库...'));
+      if (cloneRes.code !== 0) {
+        emitProgress({ taskId, label: '克隆失败', stage: 'error', percent: 100, message: cloneRes.stderr });
+        return cloneRes;
+      }
+
+      if (pullDvc && fs.existsSync(path.join(targetDir, '.dvc'))) {
+        emitProgress({ taskId, label: '检测到 DVC 配置，正在同步大文件...', stage: 'progress', percent: 55 });
+        await dvcService.installDvcHooks(targetDir, undefined, cfg.customDvcPath).catch(() => undefined);
+        const dvcRes = await dvcService.dvcPull(
+          targetDir,
+          undefined,
+          makeOutputEmitter(taskId, '正在从 Google Drive 拉取大文件...'),
+          cfg.customDvcPath
+        );
+        emitProgress({
+          taskId,
+          label: dvcRes.code === 0 ? '克隆与大文件拉取完成' : 'Git 已克隆，DVC 拉取异常',
+          stage: dvcRes.code === 0 ? 'done' : 'error',
+          percent: 100,
+          message: dvcRes.stderr || dvcRes.stdout,
+        });
+        return dvcRes;
+      }
+
+      emitProgress({ taskId, label: '克隆完成', stage: 'done', percent: 100 });
       return cloneRes;
-    }
-
-    if (pullDvc && fs.existsSync(path.join(targetDir, '.dvc'))) {
-      emitProgress({ taskId, label: '检测到 DVC 配置，正在同步大文件...', stage: 'progress', percent: 55 });
-      await dvcService.installDvcHooks(targetDir, undefined, cfg.customDvcPath).catch(() => undefined);
-      const dvcRes = await dvcService.dvcPull(
-        targetDir,
-        undefined,
-        makeOutputEmitter(taskId, '正在从 Google Drive 拉取大文件...'),
-        cfg.customDvcPath
-      );
-      emitProgress({
-        taskId,
-        label: dvcRes.code === 0 ? '克隆与大文件拉取完成' : 'Git 已克隆，DVC 拉取异常',
-        stage: dvcRes.code === 0 ? 'done' : 'error',
-        percent: 100,
-        message: dvcRes.stderr || dvcRes.stdout,
-      });
-      return dvcRes;
-    }
-
-    emitProgress({ taskId, label: '克隆完成', stage: 'done', percent: 100 });
-    return cloneRes;
+    });
   });
 
   ipcMain.handle('repo:listGDriveRepos', async (_e, options: GDriveCloneAuthOptions) => {
@@ -233,27 +259,29 @@ function registerIpc() {
   ipcMain.handle('repo:cloneFromGDrive', async (_e, options: GDriveCloneOptions): Promise<CommandResult> => {
     const cfg = getAppCfg();
     const taskId = `clone-gdrive-${Date.now()}`;
-    emitProgress({ taskId, label: '正在准备从 Google Drive 克隆...', stage: 'start', percent: 5 });
+    return runTrackedIpcTask(taskId, '从 Google Drive 克隆失败', async () => {
+      emitProgress({ taskId, label: '正在准备从 Google Drive 克隆...', stage: 'start', percent: 5 });
 
-    const res = await dvcService.cloneFromGDrive(
-      options,
-      {
-        onStage: (label, percent) => {
-          emitProgress({ taskId, label, stage: 'progress', percent });
+      const res = await dvcService.cloneFromGDrive(
+        options,
+        {
+          onStage: (label, percent) => {
+            emitProgress({ taskId, label, stage: 'progress', percent });
+          },
+          onOutput: makeOutputEmitter(taskId, '从 Google Drive 克隆...'),
         },
-        onOutput: makeOutputEmitter(taskId, '从 Google Drive 克隆...'),
-      },
-      cfg.customDvcPath
-    );
+        cfg.customDvcPath
+      );
 
-    emitProgress({
-      taskId,
-      label: res.code === 0 ? 'Google Drive 仓库克隆完成' : '从 Google Drive 克隆失败',
-      stage: res.code === 0 ? 'done' : 'error',
-      percent: 100,
-      message: res.stderr || res.stdout,
+      emitProgress({
+        taskId,
+        label: res.code === 0 ? 'Google Drive 仓库克隆完成' : '从 Google Drive 克隆失败',
+        stage: res.code === 0 ? 'done' : 'error',
+        percent: 100,
+        message: res.stderr || res.stdout,
+      });
+      return res;
     });
-    return res;
   });
 
   ipcMain.handle('repo:setOriginRemote', (_e, cwd: string, url: string) =>
@@ -267,29 +295,31 @@ function registerIpc() {
   ipcMain.handle('git:checkout', async (_e, cwd: string, target: string, syncDvc: boolean) => {
     const cfg = getAppCfg();
     const taskId = `checkout-${Date.now()}`;
-    emitProgress({ taskId, label: `正在检出 ${target}...`, stage: 'start' });
-    const res = await gitService.checkoutTarget(cwd, target);
-    if (res.code !== 0) {
-      emitProgress({ taskId, label: '检出失败', stage: 'error', message: res.stderr });
-      return res;
-    }
-    if (syncDvc && fs.existsSync(path.join(cwd, '.dvc'))) {
-      emitProgress({ taskId, label: '正在联动恢复 DVC 大文件版本...', stage: 'progress', percent: 60 });
-      const coRes = await dvcService.dvcCheckout(cwd, makeOutputEmitter(taskId, '正在执行 dvc checkout...'), cfg.customDvcPath);
-      if (coRes.code !== 0) {
-        const pullRes = await dvcService.dvcPull(cwd, undefined, makeOutputEmitter(taskId, '本地缓存缺失，正从 Drive 下载...'), cfg.customDvcPath);
-        emitProgress({
-          taskId,
-          label: pullRes.code === 0 ? '版本与大文件恢复完成' : 'DVC 恢复部分失败',
-          stage: pullRes.code === 0 ? 'done' : 'error',
-          percent: 100,
-          message: pullRes.stderr || pullRes.stdout,
-        });
-        return pullRes;
+    return runTrackedIpcTask(taskId, '检出异常', async () => {
+      emitProgress({ taskId, label: `正在检出 ${target}...`, stage: 'start' });
+      const res = await gitService.checkoutTarget(cwd, target);
+      if (res.code !== 0) {
+        emitProgress({ taskId, label: '检出失败', stage: 'error', percent: 100, message: res.stderr });
+        return res;
       }
-    }
-    emitProgress({ taskId, label: `已切换至 ${target}`, stage: 'done', percent: 100 });
-    return res;
+      if (syncDvc && fs.existsSync(path.join(cwd, '.dvc'))) {
+        emitProgress({ taskId, label: '正在联动恢复 DVC 大文件版本...', stage: 'progress', percent: 60 });
+        const coRes = await dvcService.dvcCheckout(cwd, makeOutputEmitter(taskId, '正在执行 dvc checkout...'), cfg.customDvcPath);
+        if (coRes.code !== 0) {
+          const pullRes = await dvcService.dvcPull(cwd, undefined, makeOutputEmitter(taskId, '本地缓存缺失，正从 Drive 下载...'), cfg.customDvcPath);
+          emitProgress({
+            taskId,
+            label: pullRes.code === 0 ? '版本与大文件恢复完成' : 'DVC 恢复部分失败',
+            stage: pullRes.code === 0 ? 'done' : 'error',
+            percent: 100,
+            message: pullRes.stderr || pullRes.stdout,
+          });
+          return pullRes;
+        }
+      }
+      emitProgress({ taskId, label: `已切换至 ${target}`, stage: 'done', percent: 100 });
+      return res;
+    });
   });
 
   ipcMain.handle('git:createBranch', (_e, cwd: string, name: string) => gitService.createBranch(cwd, name));
@@ -299,265 +329,285 @@ function registerIpc() {
 
   ipcMain.handle('git:fetch', async (_e, cwd: string) => {
     const taskId = `fetch-${Date.now()}`;
-    emitProgress({ taskId, label: '正在抓取远端更新...', stage: 'start' });
-    const res = await gitService.fetchRemote(cwd, makeOutputEmitter(taskId, '正在抓取远端更新...'));
-    emitProgress({
-      taskId,
-      label: res.code === 0 ? '抓取完成' : '抓取失败',
-      stage: res.code === 0 ? 'done' : 'error',
-      percent: 100,
-      message: res.stderr || res.stdout,
+    return runTrackedIpcTask(taskId, '抓取失败', async () => {
+      emitProgress({ taskId, label: '正在抓取远端更新...', stage: 'start' });
+      const res = await gitService.fetchRemote(cwd, makeOutputEmitter(taskId, '正在抓取远端更新...'));
+      emitProgress({
+        taskId,
+        label: res.code === 0 ? '抓取完成' : '抓取失败',
+        stage: res.code === 0 ? 'done' : 'error',
+        percent: 100,
+        message: res.stderr || res.stdout,
+      });
+      return res;
     });
-    return res;
   });
 
   ipcMain.handle('git:pull', async (_e, cwd: string, syncDvc: boolean) => {
     const cfg = getAppCfg();
     const taskId = `pull-${Date.now()}`;
-    const [summary, dvcInfo] = await Promise.all([
-      gitService.getRepoSummary(cwd),
-      fs.existsSync(path.join(cwd, '.dvc'))
-        ? dvcService.getDvcInfo(cwd, cfg.customDvcPath)
-        : Promise.resolve(null),
-    ]);
-    const hasGDriveRemote = Boolean(dvcInfo?.remotes.some((r) => r.isGDrive));
+    return runTrackedIpcTask(taskId, '拉取失败', async () => {
+      const [summary, dvcInfo] = await Promise.all([
+        gitService.getRepoSummary(cwd),
+        fs.existsSync(path.join(cwd, '.dvc'))
+          ? dvcService.getDvcInfo(cwd, cfg.customDvcPath)
+          : Promise.resolve(null),
+      ]);
+      const hasGDriveRemote = Boolean(dvcInfo?.remotes.some((r) => r.isGDrive));
 
-    if (summary.remotes.length === 0 && hasGDriveRemote) {
-      emitProgress({ taskId, label: '正在从 Google Drive 拉取 Git 仓库包...', stage: 'start', percent: 15 });
-      const bundleRes = await dvcService.pullGitBundleFromGDrive(
-        cwd,
-        makeOutputEmitter(taskId, '正在从 Google Drive 拉取 Git 历史...'),
-        cfg.customDvcPath
-      );
-      if (bundleRes.code !== 0) {
-        emitProgress({ taskId, label: 'Google Drive Git 拉取失败', stage: 'error', message: bundleRes.stderr });
+      if (summary.remotes.length === 0 && hasGDriveRemote) {
+        emitProgress({ taskId, label: '正在从 Google Drive 拉取 Git 仓库包...', stage: 'start', percent: 15 });
+        const bundleRes = await dvcService.pullGitBundleFromGDrive(
+          cwd,
+          makeOutputEmitter(taskId, '正在从 Google Drive 拉取 Git 历史...'),
+          cfg.customDvcPath
+        );
+        if (bundleRes.code !== 0) {
+          emitProgress({ taskId, label: 'Google Drive Git 拉取失败', stage: 'error', percent: 100, message: bundleRes.stderr });
+          return bundleRes;
+        }
+        if (syncDvc) {
+          emitProgress({ taskId, label: '正在从 Google Drive 拉取 DVC 大文件...', stage: 'progress', percent: 60 });
+          const dvcRes = await dvcService.dvcPull(cwd, undefined, makeOutputEmitter(taskId, '正在下载大文件...'), cfg.customDvcPath);
+          emitProgress({
+            taskId,
+            label: dvcRes.code === 0 ? 'Google Drive 全量拉取完成' : 'DVC 大文件拉取失败',
+            stage: dvcRes.code === 0 ? 'done' : 'error',
+            percent: 100,
+            message: dvcRes.stderr || dvcRes.stdout,
+          });
+          return dvcRes;
+        }
+        emitProgress({ taskId, label: '已从 Google Drive 拉取 Git 历史', stage: 'done', percent: 100 });
         return bundleRes;
       }
-      if (syncDvc) {
-        emitProgress({ taskId, label: '正在从 Google Drive 拉取 DVC 大文件...', stage: 'progress', percent: 60 });
-        const dvcRes = await dvcService.dvcPull(cwd, undefined, makeOutputEmitter(taskId, '正在下载大文件...'), cfg.customDvcPath);
-        emitProgress({
-          taskId,
-          label: dvcRes.code === 0 ? 'Google Drive 全量拉取完成' : 'DVC 大文件拉取失败',
-          stage: dvcRes.code === 0 ? 'done' : 'error',
-          percent: 100,
-          message: dvcRes.stderr || dvcRes.stdout,
-        });
-        return dvcRes;
-      }
-      emitProgress({ taskId, label: '已从 Google Drive 拉取 Git 历史', stage: 'done', percent: 100 });
-      return bundleRes;
-    }
 
-    emitProgress({ taskId, label: '正在从 Git 远端拉取代码与指针...', stage: 'start' });
-    const gitRes = await gitService.pullRemote(cwd, makeOutputEmitter(taskId, '正在执行 git pull...'));
-    if (gitRes.code !== 0) {
-      emitProgress({ taskId, label: 'Git 拉取失败', stage: 'error', message: gitRes.stderr });
-      return gitRes;
-    }
-    if (syncDvc && fs.existsSync(path.join(cwd, '.dvc'))) {
-      if (dvcInfo && dvcInfo.remotes.length > 0) {
-        emitProgress({ taskId, label: '正在从 Google Drive 拉取大文件...', stage: 'progress', percent: 50 });
-        const dvcRes = await dvcService.dvcPull(cwd, undefined, makeOutputEmitter(taskId, '正在从 Google Drive 下载...'), cfg.customDvcPath);
-        emitProgress({
-          taskId,
-          label: dvcRes.code === 0 ? 'Git + Google Drive 拉取完成' : 'DVC 拉取失败',
-          stage: dvcRes.code === 0 ? 'done' : 'error',
-          percent: 100,
-          message: dvcRes.stderr || dvcRes.stdout,
-        });
-        return dvcRes;
+      emitProgress({ taskId, label: '正在从 Git 远端拉取代码与指针...', stage: 'start' });
+      const gitRes = await gitService.pullRemote(cwd, makeOutputEmitter(taskId, '正在执行 git pull...'));
+      if (gitRes.code !== 0) {
+        emitProgress({ taskId, label: 'Git 拉取失败', stage: 'error', percent: 100, message: gitRes.stderr });
+        return gitRes;
       }
-    }
-    emitProgress({ taskId, label: '拉取完成', stage: 'done', percent: 100 });
-    return gitRes;
+      if (syncDvc && fs.existsSync(path.join(cwd, '.dvc'))) {
+        if (dvcInfo && dvcInfo.remotes.length > 0) {
+          emitProgress({ taskId, label: '正在从 Google Drive 拉取大文件...', stage: 'progress', percent: 50 });
+          const dvcRes = await dvcService.dvcPull(cwd, undefined, makeOutputEmitter(taskId, '正在从 Google Drive 下载...'), cfg.customDvcPath);
+          emitProgress({
+            taskId,
+            label: dvcRes.code === 0 ? 'Git + Google Drive 拉取完成' : 'DVC 拉取失败',
+            stage: dvcRes.code === 0 ? 'done' : 'error',
+            percent: 100,
+            message: dvcRes.stderr || dvcRes.stdout,
+          });
+          return dvcRes;
+        }
+      }
+      emitProgress({ taskId, label: '拉取完成', stage: 'done', percent: 100 });
+      return gitRes;
+    });
   });
 
   ipcMain.handle('git:push', async (_e, cwd: string, syncDvc: boolean) => {
     const cfg = getAppCfg();
     const taskId = `push-${Date.now()}`;
-    const hasDvcDir = fs.existsSync(path.join(cwd, '.dvc'));
-    const [summary, dvcInfo, assets, unpushedInfo, allCommits] = await Promise.all([
-      gitService.getRepoSummary(cwd),
-      hasDvcDir ? dvcService.getDvcInfo(cwd, cfg.customDvcPath) : Promise.resolve(null),
-      hasDvcDir ? dvcService.listDvcAssets(cwd, false, cfg.customDvcPath) : Promise.resolve([]),
-      gitService.getUnpushedCommits(cwd),
-      gitService.getAllCommitSummaries(cwd),
-    ]);
+    let activeSession: PushSessionDetail | null = null;
+    return runTrackedIpcTask(
+      taskId,
+      '推送异常',
+      async () => {
+        const hasDvcDir = fs.existsSync(path.join(cwd, '.dvc'));
+        const [summary, dvcInfo, assets, unpushedInfo, allCommits] = await Promise.all([
+          gitService.getRepoSummary(cwd),
+          hasDvcDir ? dvcService.getDvcInfo(cwd, cfg.customDvcPath) : Promise.resolve(null),
+          hasDvcDir ? dvcService.listDvcAssets(cwd, false, cfg.customDvcPath) : Promise.resolve([]),
+          gitService.getUnpushedCommits(cwd),
+          gitService.getAllCommitSummaries(cwd),
+        ]);
 
-    const defaultDvcRemote = dvcInfo?.remotes.find((r) => r.isDefault) || dvcInfo?.remotes[0];
-    const originRemote = summary.remotes.find((r) => r.name === 'origin') || summary.remotes[0];
-    const shouldPushDvc = Boolean(syncDvc && hasDvcDir && dvcInfo && dvcInfo.remotes.length > 0);
-    const isPureGDrive = summary.remotes.length === 0 && Boolean(defaultDvcRemote?.isGDrive);
-    const driveSync = gitService.readDriveSyncState(cwd);
-    const driveSyncedSet = new Set(driveSync.syncedShas);
+        const defaultDvcRemote = dvcInfo?.remotes.find((r) => r.isDefault) || dvcInfo?.remotes[0];
+        const originRemote = summary.remotes.find((r) => r.name === 'origin') || summary.remotes[0];
+        const shouldPushDvc = Boolean(syncDvc && hasDvcDir && dvcInfo && dvcInfo.remotes.length > 0);
+        const isPureGDrive = summary.remotes.length === 0 && Boolean(defaultDvcRemote?.isGDrive);
+        const driveSync = gitService.readDriveSyncState(cwd);
+        const driveSyncedSet = new Set(driveSync.syncedShas);
 
-    const dvcFiles: PushFileDetail[] = shouldPushDvc
-      ? assets.map((a) => ({
-          dvcFilePath: a.dvcFilePath,
-          assetPath: a.assetPath,
-          sizeBytes: a.sizeBytes,
-          sizeFormatted: a.sizeFormatted,
-          md5: a.md5,
-          status: 'queued',
-        }))
-      : [];
+        const dvcFiles: PushFileDetail[] = shouldPushDvc
+          ? assets.map((a) => ({
+              dvcFilePath: a.dvcFilePath,
+              assetPath: a.assetPath,
+              sizeBytes: a.sizeBytes,
+              sizeFormatted: a.sizeFormatted,
+              md5: a.md5,
+              status: 'queued',
+            }))
+          : [];
 
-    const pendingDriveCommits = allCommits.filter((c) => !driveSyncedSet.has(c.sha));
-    const totalBytes = dvcFiles.reduce((sum, f) => sum + f.sizeBytes, 0);
-    const session: PushSessionDetail = {
-      id: taskId,
-      startedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-      mode: isPureGDrive ? 'pure_gdrive' : shouldPushDvc ? 'git_and_dvc' : 'git_only',
-      status: 'running',
-      remoteUrl: defaultDvcRemote?.url,
-      gitRemoteUrl: originRemote?.url || (isPureGDrive ? `${defaultDvcRemote?.url.replace(/\/+$/, '')}/_git/repo.bundle` : undefined),
-      gitBundle: isPureGDrive
-        ? {
-            sizeBytes: 0,
-            sizeFormatted: '待打包',
-            status: 'queued',
-            remotePath: `${defaultDvcRemote?.url.replace(/\/+$/, '')}/_git/repo.bundle`,
-          }
-        : undefined,
-      gitCommits: isPureGDrive
-        ? pendingDriveCommits.map((c) => ({
-            shortSha: c.shortSha,
-            message: c.message,
-            status: 'pending',
-          }))
-        : unpushedInfo.unpushedList.map((c) => ({
-            shortSha: c.shortSha,
-            message: c.message,
-            status: summary.remotes.length > 0 ? 'pending' : 'skipped',
-          })),
-      dvcFiles,
-      totalBytes,
-      uploadedBytes: 0,
-    };
+        const pendingDriveCommits = allCommits.filter((c) => !driveSyncedSet.has(c.sha));
+        const totalBytes = dvcFiles.reduce((sum, f) => sum + f.sizeBytes, 0);
+        const session: PushSessionDetail = {
+          id: taskId,
+          startedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+          mode: isPureGDrive ? 'pure_gdrive' : shouldPushDvc ? 'git_and_dvc' : 'git_only',
+          status: 'running',
+          remoteUrl: defaultDvcRemote?.url,
+          gitRemoteUrl: originRemote?.url || (isPureGDrive ? `${defaultDvcRemote?.url.replace(/\/+$/, '')}/_git/repo.bundle` : undefined),
+          gitBundle: isPureGDrive
+            ? {
+                sizeBytes: 0,
+                sizeFormatted: '待打包',
+                status: 'queued',
+                remotePath: `${defaultDvcRemote?.url.replace(/\/+$/, '')}/_git/repo.bundle`,
+              }
+            : undefined,
+          gitCommits: isPureGDrive
+            ? pendingDriveCommits.map((c) => ({
+                shortSha: c.shortSha,
+                message: c.message,
+                status: 'pending',
+              }))
+            : unpushedInfo.unpushedList.map((c) => ({
+                shortSha: c.shortSha,
+                message: c.message,
+                status: summary.remotes.length > 0 ? 'pending' : 'skipped',
+              })),
+          dvcFiles,
+          totalBytes,
+          uploadedBytes: 0,
+        };
+        activeSession = session;
 
-    emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
-
-    if (shouldPushDvc) {
-      emitProgress({ taskId, label: '正在上传 DVC 大文件到 Google Drive...', stage: 'start', percent: 5 });
-      const dvcRes = await dvcService.dvcPushDetailed(cwd, {
-        customDvcPath: cfg.customDvcPath,
-        onOutput: makeOutputEmitter(taskId, '正在上传至 Google Drive...'),
-        onFileEvent: (ev) => {
-          const item = session.dvcFiles.find((f) => f.dvcFilePath === ev.dvcFilePath);
-          if (item) {
-            item.status = ev.status;
-            if (ev.elapsedMs !== undefined) item.elapsedMs = ev.elapsedMs;
-            if (ev.error) item.error = ev.error;
-          }
-          const completed = session.dvcFiles.filter((f) =>
-            f.status === 'pushed' || f.status === 'skipped' || f.status === 'failed'
-          );
-          session.uploadedBytes = completed
-            .filter((f) => f.status === 'pushed' || f.status === 'skipped')
-            .reduce((sum, f) => sum + f.sizeBytes, 0);
-          const pct = session.dvcFiles.length > 0
-            ? Math.round((completed.length / session.dvcFiles.length) * 80)
-            : 75;
-          emitProgress({
-            taskId,
-            label: `Google Drive 同步 (${completed.length}/${session.dvcFiles.length}): ${item?.assetPath || ev.dvcFilePath}`,
-            stage: 'progress',
-            percent: pct,
-          });
-          emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
-        },
-      });
-      if (dvcRes.code !== 0) {
-        session.status = 'error';
-        session.finishedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-        session.summaryMessage = dvcRes.stderr || dvcRes.stdout || 'Google Drive 上传失败';
         emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
-        emitProgress({ taskId, label: 'Google Drive 上传失败，已中止 Git 推送以防断链', stage: 'error', message: dvcRes.stderr || dvcRes.stdout });
-        return dvcRes;
-      }
-    }
 
-    if (summary.remotes.length === 0) {
-      if (isPureGDrive) {
-        const t0 = Date.now();
-        if (session.gitBundle) {
-          session.gitBundle = { ...session.gitBundle, status: 'uploading', sizeFormatted: '打包上传中...' };
-          emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
-        }
-        emitProgress({ taskId, label: '正在打包并上传 Git 历史与代码到 Google Drive...', stage: 'progress', percent: 88 });
-        const bundleRes = await dvcService.pushGitBundleToGDrive(
-          cwd,
-          makeOutputEmitter(taskId, '上传 Git 仓库包...'),
-          cfg.customDvcPath
-        );
-        const elapsedMs = Date.now() - t0;
-        if (bundleRes.code !== 0) {
-          if (session.gitBundle) {
-            session.gitBundle = {
-              ...session.gitBundle,
-              status: 'failed',
-              sizeBytes: bundleRes.sizeBytes ?? 0,
-              sizeFormatted: bundleRes.sizeFormatted ?? '-',
-              elapsedMs,
-              error: bundleRes.stderr || bundleRes.stdout,
-            };
+        if (shouldPushDvc) {
+          emitProgress({ taskId, label: '正在上传 DVC 大文件到 Google Drive...', stage: 'start', percent: 5 });
+          const dvcRes = await dvcService.dvcPushDetailed(cwd, {
+            customDvcPath: cfg.customDvcPath,
+            onOutput: makeOutputEmitter(taskId, '正在上传至 Google Drive...'),
+            onFileEvent: (ev) => {
+              const item = session.dvcFiles.find((f) => f.dvcFilePath === ev.dvcFilePath);
+              if (item) {
+                item.status = ev.status;
+                if (ev.elapsedMs !== undefined) item.elapsedMs = ev.elapsedMs;
+                if (ev.error) item.error = ev.error;
+              }
+              const completed = session.dvcFiles.filter((f) =>
+                f.status === 'pushed' || f.status === 'skipped' || f.status === 'failed'
+              );
+              session.uploadedBytes = completed
+                .filter((f) => f.status === 'pushed' || f.status === 'skipped')
+                .reduce((sum, f) => sum + f.sizeBytes, 0);
+              const pct = session.dvcFiles.length > 0
+                ? Math.round((completed.length / session.dvcFiles.length) * 80)
+                : 75;
+              emitProgress({
+                taskId,
+                label: `Google Drive 同步 (${completed.length}/${session.dvcFiles.length}): ${item?.assetPath || ev.dvcFilePath}`,
+                stage: 'progress',
+                percent: pct,
+              });
+              emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
+            },
+          });
+          if (dvcRes.code !== 0) {
+            session.status = 'error';
+            session.finishedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+            session.summaryMessage = dvcRes.stderr || dvcRes.stdout || 'Google Drive 上传失败';
+            emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
+            emitProgress({ taskId, label: 'Google Drive 上传失败，已中止 Git 推送以防断链', stage: 'error', percent: 100, message: dvcRes.stderr || dvcRes.stdout });
+            return dvcRes;
           }
-          session.gitCommits = session.gitCommits.map((c) => ({ ...c, status: 'failed' }));
+        }
+
+        if (summary.remotes.length === 0) {
+          if (isPureGDrive) {
+            const t0 = Date.now();
+            if (session.gitBundle) {
+              session.gitBundle = { ...session.gitBundle, status: 'uploading', sizeFormatted: '打包上传中...' };
+              emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
+            }
+            emitProgress({ taskId, label: '正在打包并上传 Git 历史与代码到 Google Drive...', stage: 'progress', percent: 88 });
+            const bundleRes = await dvcService.pushGitBundleToGDrive(
+              cwd,
+              makeOutputEmitter(taskId, '上传 Git 仓库包...'),
+              cfg.customDvcPath
+            );
+            const elapsedMs = Date.now() - t0;
+            if (bundleRes.code !== 0) {
+              if (session.gitBundle) {
+                session.gitBundle = {
+                  ...session.gitBundle,
+                  status: 'failed',
+                  sizeBytes: bundleRes.sizeBytes ?? 0,
+                  sizeFormatted: bundleRes.sizeFormatted ?? '-',
+                  elapsedMs,
+                  error: bundleRes.stderr || bundleRes.stdout,
+                };
+              }
+              session.gitCommits = session.gitCommits.map((c) => ({ ...c, status: 'failed' }));
+              session.status = 'error';
+              session.finishedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+              session.summaryMessage = bundleRes.stderr || 'Git 仓库包上传 Google Drive 失败';
+              emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
+              emitProgress({ taskId, label: 'Git 仓库包上传失败', stage: 'error', percent: 100, message: bundleRes.stderr });
+              return bundleRes;
+            }
+
+            if (session.gitBundle) {
+              session.gitBundle = {
+                ...session.gitBundle,
+                status: 'pushed',
+                sizeBytes: bundleRes.sizeBytes ?? 0,
+                sizeFormatted: bundleRes.sizeFormatted ?? '0 B',
+                elapsedMs,
+                remotePath: bundleRes.remotePath || session.gitBundle.remotePath,
+              };
+            }
+            session.gitCommits = session.gitCommits.map((c) => ({ ...c, status: 'pushed' }));
+            session.status = 'success';
+            session.finishedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+            session.summaryMessage = 'Google Drive 全量推送完成（DVC 大文件 + Git 历史代码包均已同步）';
+            emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
+            emitProgress({ taskId, label: session.summaryMessage, stage: 'done', percent: 100, message: bundleRes.stdout });
+            return bundleRes;
+          }
+
+          const errMsg = '当前仓库尚未绑定 Git 远端或 Google Drive 远端，无法推送。';
           session.status = 'error';
           session.finishedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-          session.summaryMessage = bundleRes.stderr || 'Git 仓库包上传 Google Drive 失败';
+          session.summaryMessage = errMsg;
           emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
-          emitProgress({ taskId, label: 'Git 仓库包上传失败', stage: 'error', percent: 100, message: bundleRes.stderr });
-          return bundleRes;
+          emitProgress({ taskId, label: errMsg, stage: 'error', percent: 100, message: errMsg });
+          return { code: 1, stdout: '', stderr: errMsg };
         }
 
-        if (session.gitBundle) {
-          session.gitBundle = {
-            ...session.gitBundle,
-            status: 'pushed',
-            sizeBytes: bundleRes.sizeBytes ?? 0,
-            sizeFormatted: bundleRes.sizeFormatted ?? '0 B',
-            elapsedMs,
-            remotePath: bundleRes.remotePath || session.gitBundle.remotePath,
-          };
-        }
-        session.gitCommits = session.gitCommits.map((c) => ({ ...c, status: 'pushed' }));
-        session.status = 'success';
+        emitProgress({ taskId, label: '正在推送 Git 代码与指针到远端...', stage: 'progress', percent: 90 });
+        const gitRes = await gitService.pushRemote(cwd, makeOutputEmitter(taskId, '正在执行 git push...'));
+        session.gitCommits = session.gitCommits.map((c) => ({
+          ...c,
+          status: gitRes.code === 0 ? 'pushed' : 'failed',
+        }));
+        session.status = gitRes.code === 0 ? 'success' : 'error';
         session.finishedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-        session.summaryMessage = 'Google Drive 全量推送完成（DVC 大文件 + Git 历史代码包均已同步）';
+        session.summaryMessage = gitRes.code === 0 ? 'Git 指针与 Google Drive 大文件已全部推送完成' : (gitRes.stderr || 'Git 推送失败');
         emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
-        emitProgress({ taskId, label: session.summaryMessage, stage: 'done', percent: 100, message: bundleRes.stdout });
-        return bundleRes;
+        emitProgress({
+          taskId,
+          label: gitRes.code === 0 ? '双端推送全部完成' : 'Git 推送失败',
+          stage: gitRes.code === 0 ? 'done' : 'error',
+          percent: 100,
+          message: gitRes.stderr || gitRes.stdout,
+        });
+        return gitRes;
+      },
+      (msg) => {
+        if (activeSession) {
+          activeSession.status = 'error';
+          activeSession.finishedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+          activeSession.summaryMessage = msg;
+          emitPushDetail({ ...activeSession, dvcFiles: activeSession.dvcFiles.map((f) => ({ ...f })) });
+        }
       }
-
-      const errMsg = '当前仓库尚未绑定 Git 远端或 Google Drive 远端，无法推送。';
-      session.status = 'error';
-      session.finishedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-      session.summaryMessage = errMsg;
-      emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
-      emitProgress({ taskId, label: errMsg, stage: 'error', percent: 100, message: errMsg });
-      return { code: 1, stdout: '', stderr: errMsg };
-    }
-
-    emitProgress({ taskId, label: '正在推送 Git 代码与指针到远端...', stage: 'progress', percent: 90 });
-    const gitRes = await gitService.pushRemote(cwd, makeOutputEmitter(taskId, '正在执行 git push...'));
-    session.gitCommits = session.gitCommits.map((c) => ({
-      ...c,
-      status: gitRes.code === 0 ? 'pushed' : 'failed',
-    }));
-    session.status = gitRes.code === 0 ? 'success' : 'error';
-    session.finishedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-    session.summaryMessage = gitRes.code === 0 ? 'Git 指针与 Google Drive 大文件已全部推送完成' : (gitRes.stderr || 'Git 推送失败');
-    emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
-    emitProgress({
-      taskId,
-      label: gitRes.code === 0 ? '双端推送全部完成' : 'Git 推送失败',
-      stage: gitRes.code === 0 ? 'done' : 'error',
-      percent: 100,
-      message: gitRes.stderr || gitRes.stdout,
-    });
-    return gitRes;
+    );
   });
 
   ipcMain.handle('git:getWorkingDiff', (_e, cwd: string, filePath: string, staged: boolean) =>
@@ -586,139 +636,161 @@ function registerIpc() {
   ipcMain.handle('dvc:trackFile', async (_e, cwd: string, filePath: string) => {
     const cfg = getAppCfg();
     const taskId = `track-${Date.now()}`;
-    emitProgress({ taskId, label: `正在将 ${filePath} 转交 DVC 计算哈希...`, stage: 'start' });
-    const res = await dvcService.trackWithDvc(cwd, filePath, makeOutputEmitter(taskId, '正在执行 dvc add...'), cfg.customDvcPath);
-    emitProgress({
-      taskId,
-      label: res.code === 0 ? `已生成 ${filePath}.dvc 并加入暂存区` : 'DVC 追踪失败',
-      stage: res.code === 0 ? 'done' : 'error',
-      percent: 100,
-      message: res.stderr || res.stdout,
+    return runTrackedIpcTask(taskId, 'DVC 追踪异常', async () => {
+      emitProgress({ taskId, label: `正在将 ${filePath} 转交 DVC 计算哈希...`, stage: 'start' });
+      const res = await dvcService.trackWithDvc(cwd, filePath, makeOutputEmitter(taskId, '正在执行 dvc add...'), cfg.customDvcPath);
+      emitProgress({
+        taskId,
+        label: res.code === 0 ? `已生成 ${filePath}.dvc 并加入暂存区` : 'DVC 追踪失败',
+        stage: res.code === 0 ? 'done' : 'error',
+        percent: 100,
+        message: res.stderr || res.stdout,
+      });
+      return res;
     });
-    return res;
   });
 
   ipcMain.handle('dvc:trackFiles', async (_e, cwd: string, filePaths: string[]) => {
     const cfg = getAppCfg();
     const taskId = `track-batch-${Date.now()}`;
-    emitProgress({ taskId, label: `正在将 ${filePaths.length} 个大文件转交 DVC...`, stage: 'start' });
-    const res = await dvcService.trackMultipleWithDvc(
-      cwd,
-      filePaths,
-      (filePath, idx, total) => {
-        emitProgress({
-          taskId,
-          label: `正在转交第 ${idx}/${total} 个大文件: ${filePath}`,
-          stage: 'progress',
-          percent: Math.round(((idx - 1) / Math.max(1, total)) * 100),
-        });
-      },
-      makeOutputEmitter(taskId, '正在执行 dvc add...'),
-      cfg.customDvcPath
-    );
-    emitProgress({
-      taskId,
-      label: res.code === 0 ? `已将 ${filePaths.length} 个大文件转交 DVC 并加入暂存区` : '批量 DVC 追踪失败',
-      stage: res.code === 0 ? 'done' : 'error',
-      percent: 100,
-      message: res.stderr || res.stdout,
+    return runTrackedIpcTask(taskId, '批量 DVC 追踪异常', async () => {
+      emitProgress({ taskId, label: `正在将 ${filePaths.length} 个大文件转交 DVC...`, stage: 'start' });
+      const res = await dvcService.trackMultipleWithDvc(
+        cwd,
+        filePaths,
+        (filePath, idx, total) => {
+          emitProgress({
+            taskId,
+            label: `正在转交第 ${idx}/${total} 个大文件: ${filePath}`,
+            stage: 'progress',
+            percent: Math.round(((idx - 1) / Math.max(1, total)) * 100),
+          });
+        },
+        makeOutputEmitter(taskId, '正在执行 dvc add...'),
+        cfg.customDvcPath
+      );
+      emitProgress({
+        taskId,
+        label: res.code === 0 ? `已将 ${filePaths.length} 个大文件转交 DVC 并加入暂存区` : '批量 DVC 追踪失败',
+        stage: res.code === 0 ? 'done' : 'error',
+        percent: 100,
+        message: res.stderr || res.stdout,
+      });
+      return res;
     });
-    return res;
   });
 
   ipcMain.handle('dvc:push', async (_e, cwd: string, targets?: string[]) => {
     const cfg = getAppCfg();
     const taskId = `dvc-push-${Date.now()}`;
-    const [dvcInfo, assets] = await Promise.all([
-      dvcService.getDvcInfo(cwd, cfg.customDvcPath),
-      dvcService.listDvcAssets(cwd, false, cfg.customDvcPath),
-    ]);
-    const defaultDvcRemote = dvcInfo.remotes.find((r) => r.isDefault) || dvcInfo.remotes[0];
-    const targetAssets = targets && targets.length > 0
-      ? assets.filter((a) => targets.includes(a.dvcFilePath))
-      : assets;
+    let activeSession: PushSessionDetail | null = null;
+    return runTrackedIpcTask(
+      taskId,
+      'Google Drive 上传异常',
+      async () => {
+        const [dvcInfo, assets] = await Promise.all([
+          dvcService.getDvcInfo(cwd, cfg.customDvcPath),
+          dvcService.listDvcAssets(cwd, false, cfg.customDvcPath),
+        ]);
+        const defaultDvcRemote = dvcInfo.remotes.find((r) => r.isDefault) || dvcInfo.remotes[0];
+        const targetAssets = targets && targets.length > 0
+          ? assets.filter((a) => targets.includes(a.dvcFilePath))
+          : assets;
 
-    const dvcFiles: PushFileDetail[] = targetAssets.map((a) => ({
-      dvcFilePath: a.dvcFilePath,
-      assetPath: a.assetPath,
-      sizeBytes: a.sizeBytes,
-      sizeFormatted: a.sizeFormatted,
-      md5: a.md5,
-      status: 'queued',
-    }));
+        const dvcFiles: PushFileDetail[] = targetAssets.map((a) => ({
+          dvcFilePath: a.dvcFilePath,
+          assetPath: a.assetPath,
+          sizeBytes: a.sizeBytes,
+          sizeFormatted: a.sizeFormatted,
+          md5: a.md5,
+          status: 'queued',
+        }));
 
-    const session: PushSessionDetail = {
-      id: taskId,
-      startedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-      mode: 'dvc_only',
-      status: 'running',
-      remoteUrl: defaultDvcRemote?.url,
-      gitCommits: [],
-      dvcFiles,
-      totalBytes: dvcFiles.reduce((sum, f) => sum + f.sizeBytes, 0),
-      uploadedBytes: 0,
-    };
+        const session: PushSessionDetail = {
+          id: taskId,
+          startedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+          mode: 'dvc_only',
+          status: 'running',
+          remoteUrl: defaultDvcRemote?.url,
+          gitCommits: [],
+          dvcFiles,
+          totalBytes: dvcFiles.reduce((sum, f) => sum + f.sizeBytes, 0),
+          uploadedBytes: 0,
+        };
+        activeSession = session;
 
-    emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
-    emitProgress({ taskId, label: '正在上传大文件到 Google Drive...', stage: 'start', percent: 5 });
+        emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
+        emitProgress({ taskId, label: '正在上传大文件到 Google Drive...', stage: 'start', percent: 5 });
 
-    const res = await dvcService.dvcPushDetailed(cwd, {
-      targets,
-      customDvcPath: cfg.customDvcPath,
-      onOutput: makeOutputEmitter(taskId, '正在上传到 Google Drive...'),
-      onFileEvent: (ev) => {
-        const item = session.dvcFiles.find((f) => f.dvcFilePath === ev.dvcFilePath);
-        if (item) {
-          item.status = ev.status;
-          if (ev.elapsedMs !== undefined) item.elapsedMs = ev.elapsedMs;
-          if (ev.error) item.error = ev.error;
-        }
-        const completed = session.dvcFiles.filter((f) =>
-          f.status === 'pushed' || f.status === 'skipped' || f.status === 'failed'
-        );
-        session.uploadedBytes = completed
-          .filter((f) => f.status === 'pushed' || f.status === 'skipped')
-          .reduce((sum, f) => sum + f.sizeBytes, 0);
-        const pct = session.dvcFiles.length > 0
-          ? Math.round((completed.length / session.dvcFiles.length) * 100)
-          : 100;
+        const res = await dvcService.dvcPushDetailed(cwd, {
+          targets,
+          customDvcPath: cfg.customDvcPath,
+          onOutput: makeOutputEmitter(taskId, '正在上传到 Google Drive...'),
+          onFileEvent: (ev) => {
+            const item = session.dvcFiles.find((f) => f.dvcFilePath === ev.dvcFilePath);
+            if (item) {
+              item.status = ev.status;
+              if (ev.elapsedMs !== undefined) item.elapsedMs = ev.elapsedMs;
+              if (ev.error) item.error = ev.error;
+            }
+            const completed = session.dvcFiles.filter((f) =>
+              f.status === 'pushed' || f.status === 'skipped' || f.status === 'failed'
+            );
+            session.uploadedBytes = completed
+              .filter((f) => f.status === 'pushed' || f.status === 'skipped')
+              .reduce((sum, f) => sum + f.sizeBytes, 0);
+            const pct = session.dvcFiles.length > 0
+              ? Math.round((completed.length / session.dvcFiles.length) * 100)
+              : 100;
+            emitProgress({
+              taskId,
+              label: `Google Drive 同步 (${completed.length}/${session.dvcFiles.length}): ${item?.assetPath || ev.dvcFilePath}`,
+              stage: 'progress',
+              percent: pct,
+            });
+            emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
+          },
+        });
+
+        session.status = res.code === 0 ? 'success' : 'error';
+        session.finishedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+        session.summaryMessage = res.code === 0 ? 'Google Drive 大文件上传完成' : (res.stderr || res.stdout || 'Google Drive 上传失败');
+        emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
         emitProgress({
           taskId,
-          label: `Google Drive 同步 (${completed.length}/${session.dvcFiles.length}): ${item?.assetPath || ev.dvcFilePath}`,
-          stage: 'progress',
-          percent: pct,
+          label: res.code === 0 ? 'Google Drive 上传完成' : 'Google Drive 上传失败',
+          stage: res.code === 0 ? 'done' : 'error',
+          percent: 100,
+          message: res.stderr || res.stdout,
         });
-        emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
+        return res;
       },
-    });
-
-    session.status = res.code === 0 ? 'success' : 'error';
-    session.finishedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-    session.summaryMessage = res.code === 0 ? 'Google Drive 大文件上传完成' : (res.stderr || res.stdout || 'Google Drive 上传失败');
-    emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
-    emitProgress({
-      taskId,
-      label: res.code === 0 ? 'Google Drive 上传完成' : 'Google Drive 上传失败',
-      stage: res.code === 0 ? 'done' : 'error',
-      percent: 100,
-      message: res.stderr || res.stdout,
-    });
-    return res;
+      (msg) => {
+        if (activeSession) {
+          activeSession.status = 'error';
+          activeSession.finishedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+          activeSession.summaryMessage = msg;
+          emitPushDetail({ ...activeSession, dvcFiles: activeSession.dvcFiles.map((f) => ({ ...f })) });
+        }
+      }
+    );
   });
 
   ipcMain.handle('dvc:pull', async (_e, cwd: string, targets?: string[]) => {
     const cfg = getAppCfg();
     const taskId = `dvc-pull-${Date.now()}`;
-    emitProgress({ taskId, label: '正在从 Google Drive 下载大文件...', stage: 'start' });
-    const res = await dvcService.dvcPull(cwd, targets, makeOutputEmitter(taskId, '正在从 Google Drive 下载...'), cfg.customDvcPath);
-    emitProgress({
-      taskId,
-      label: res.code === 0 ? 'Google Drive 下载完成' : 'Google Drive 下载失败',
-      stage: res.code === 0 ? 'done' : 'error',
-      percent: 100,
-      message: res.stderr || res.stdout,
+    return runTrackedIpcTask(taskId, 'Google Drive 下载失败', async () => {
+      emitProgress({ taskId, label: '正在从 Google Drive 下载大文件...', stage: 'start' });
+      const res = await dvcService.dvcPull(cwd, targets, makeOutputEmitter(taskId, '正在从 Google Drive 下载...'), cfg.customDvcPath);
+      emitProgress({
+        taskId,
+        label: res.code === 0 ? 'Google Drive 下载完成' : 'Google Drive 下载失败',
+        stage: res.code === 0 ? 'done' : 'error',
+        percent: 100,
+        message: res.stderr || res.stdout,
+      });
+      return res;
     });
-    return res;
   });
 
   ipcMain.handle('dvc:checkout', async (_e, cwd: string) => {
@@ -729,16 +801,18 @@ function registerIpc() {
   ipcMain.handle('dvc:gcWorkspace', async (_e, cwd: string) => {
     const cfg = getAppCfg();
     const taskId = `dvc-gc-${Date.now()}`;
-    emitProgress({ taskId, label: '正在清理本地过期 DVC 缓存...', stage: 'start' });
-    const res = await dvcService.dvcGcWorkspace(cwd, makeOutputEmitter(taskId, 'dvc gc -w -f'), cfg.customDvcPath);
-    emitProgress({
-      taskId,
-      label: res.code === 0 ? '缓存清理完成' : '缓存清理失败',
-      stage: res.code === 0 ? 'done' : 'error',
-      percent: 100,
-      message: res.stderr || res.stdout,
+    return runTrackedIpcTask(taskId, '缓存清理失败', async () => {
+      emitProgress({ taskId, label: '正在清理本地过期 DVC 缓存...', stage: 'start' });
+      const res = await dvcService.dvcGcWorkspace(cwd, makeOutputEmitter(taskId, 'dvc gc -w -f'), cfg.customDvcPath);
+      emitProgress({
+        taskId,
+        label: res.code === 0 ? '缓存清理完成' : '缓存清理失败',
+        stage: res.code === 0 ? 'done' : 'error',
+        percent: 100,
+        message: res.stderr || res.stdout,
+      });
+      return res;
     });
-    return res;
   });
 
   ipcMain.handle('dvc:freeLocalAsset', (_e, cwd: string, dvcFilePath: string) =>
