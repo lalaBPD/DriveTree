@@ -71,6 +71,11 @@ const api = {
     listAssets: (cwd: string, checkCloudStatus = false) =>
       ipcRenderer.invoke('dvc:listAssets', cwd, checkCloudStatus),
   },
+  app: {
+    checkUpdate: () => ipcRenderer.invoke('app:checkUpdate'),
+    performUpdate: () => ipcRenderer.invoke('app:performUpdate'),
+    relaunch: () => ipcRenderer.invoke('app:relaunch'),
+  },
   onTaskProgress: (callback: (event: TaskProgressEvent) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, payload: TaskProgressEvent) => {
       callback(payload);

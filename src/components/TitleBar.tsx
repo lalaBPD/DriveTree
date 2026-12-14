@@ -1,5 +1,5 @@
 import React from 'react';
-import { Cloud, Minus, Moon, Plus, Square, Sun, X } from 'lucide-react';
+import { ArrowDownCircle, Cloud, Minus, Moon, Plus, Square, Sun, X } from 'lucide-react';
 import type { DvcInfo, RepoSummary, ThemeMode } from '../types/drivetree';
 
 interface TitleBarProps {
@@ -8,10 +8,12 @@ interface TitleBarProps {
   repoSummaries: Record<string, RepoSummary>;
   activeDvcInfo: DvcInfo | null;
   theme: ThemeMode;
+  updateBehindCount: number;
   onSelectRepo: (repoPath: string) => void;
   onCloseRepo: (repoPath: string) => void;
   onOpenRepoModal: () => void;
   onOpenDriveSettings: () => void;
+  onOpenAppUpdate: () => void;
   onToggleTheme: () => void;
 }
 
@@ -21,10 +23,12 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   repoSummaries,
   activeDvcInfo,
   theme,
+  updateBehindCount,
   onSelectRepo,
   onCloseRepo,
   onOpenRepoModal,
   onOpenDriveSettings,
+  onOpenAppUpdate,
   onToggleTheme,
 }) => {
   const gdriveRemote = activeDvcInfo?.remotes.find((r) => r.isGDrive);
@@ -112,6 +116,26 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             </span>
           </button>
         )}
+
+        <button
+          type="button"
+          onClick={onOpenAppUpdate}
+          title="检查或拉取 DriveTree 最新 Git 版本"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--dt-border)] bg-[var(--dt-surface)] hover:bg-[var(--dt-hover)] text-[var(--dt-text)] text-xs font-medium transition cursor-pointer"
+        >
+          {updateBehindCount > 0 ? (
+            <>
+              <span className="w-2 h-2 rounded-full" style={{ backgroundColor: 'var(--dt-drive)' }} />
+              <ArrowDownCircle className="w-3.5 h-3.5" style={{ color: 'var(--dt-drive)' }} />
+              <span style={{ color: 'var(--dt-drive)' }}>发现更新 ({updateBehindCount})</span>
+            </>
+          ) : (
+            <>
+              <ArrowDownCircle className="w-3.5 h-3.5 text-[var(--dt-muted)]" />
+              <span>版本更新</span>
+            </>
+          )}
+        </button>
 
         <button
           type="button"

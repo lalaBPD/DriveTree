@@ -1,6 +1,18 @@
-import React, { useState } from 'react';
-import { Cloud, FolderOpen, Loader2, RefreshCw, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowDownCircle,
+  CheckCircle2,
+  Cloud,
+  FolderOpen,
+  Loader2,
+  RefreshCw,
+  RotateCw,
+  X,
+} from 'lucide-react';
 import type {
+  AppUpdateCheckResult,
+  AppUpdatePerformResult,
   BranchInfo,
   DvcInfo,
   GDriveCloneOptions,
@@ -1281,6 +1293,242 @@ export const PushDetailsModal: React.FC<{
           >
             关闭（后台继续执行）
           </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+
+// 6. DriveTree App Self-Update Modal
+export const AppUpdateModal: React.FC<{
+  initialCheck: AppUpdateCheckResult | null;
+  onCheckResult: (res: AppUpdateCheckResult) => void;
+  onClose: () => void;
+}> = ({ initialCheck, onCheckResult, onClose }) => {
+  const [checkInfo, setCheckInfo] = useState<AppUpdateCheckResult | null>(initialCheck);
+  const [checking, setChecking] = useState(false);
+  const [updating, setUpdating] = useState(false);
+  const [updateResult, setUpdateResult] = useState<AppUpdatePerformResult | null>(null);
+
+  async function handleCheck() {
+    setChecking(true);
+    try {
+      const res = await window.drivetree.app.checkUpdate();
+      setCheckInfo(res);
+      onCheckResult(res);
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  useEffect(() => {
+    handleCheck();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function handlePerformUpdate() {
+    setUpdating(true);
+    setUpdateResult(null);
+    try {
+      const res = await window.drivetree.app.performUpdate();
+      setUpdateResult(res);
+      if (res.ok) {
+        const refreshed = await window.drivetree.app.checkUpdate();
+        setCheckInfo(refreshed);
+        onCheckResult(refreshed);
+      }
+    } finally {
+      setUpdating(false);
+    }
+  }
+
+  const canUpdate = Boolean(
+    checkInfo?.ok &&
+      checkInfo.isGitRepo &&
+      checkInfo.behindCount > 0 &&
+      !checkInfo.hasLocalChanges &&
+      !updateResult?.needsRestart
+  );
+
+  return (
+    <ModalShell title="DriveTree 软件版本更新（Git）" onClose={onClose} wide>
+      <div className="space-y-3">
+        {/* Current Version Card */}
+        <div className="p-3 rounded-lg border border-[var(--dt-border)] bg-[var(--dt-sidebar)] space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-[var(--dt-text)]">当前本地版本</span>
+            <button
+              type="button"
+              disabled={checking || updating}
+              onClick={handleCheck}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-[var(--dt-border)] bg-[var(--dt-elevated)] hover:bg-[var(--dt-hover)] disabled:opacity-45 cursor-pointer"
+            >
+              {checking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+              <span>{checking ? '检查中...' : '重新检查更新'}</span>
+            </button>
+          </div>
+
+          {checkInfo ? (
+            <div className="space-y-1 text-[11px] font-mono">
+              <div className="flex flex-wrap items-center gap-2 text-[var(--dt-text)]">
+                <span className="px-1.5 py-0.5 rounded bg-[var(--dt-surface)] border border-[var(--dt-border)]">
+                  分支: {checkInfo.branch || '-'}
+                </span>
+                <span className="px-1.5 py-0.5 rounded bg-[var(--dt-surface)] border border-[var(--dt-border)]">
+                  SHA: {checkInfo.currentSha || '-'}
+                </span>
+                {checkInfo.currentDate && <span className="text-[var(--dt-muted)]">{checkInfo.currentDate}</span>}
+              </div>
+              {checkInfo.currentSubject && (
+                <div className="text-[var(--dt-text)] truncate" title={checkInfo.currentSubject}>
+                  最近提交：{checkInfo.currentSubject}
+                </div>
+              )}
+              {checkInfo.remoteUrl && (
+                <div className="text-[var(--dt-muted)] truncate" title={checkInfo.remoteUrl}>
+                  远端仓库：{checkInfo.remoteUrl}
+                </div>
+              )}
+              <div className="text-[var(--dt-muted)] truncate" title={checkInfo.appRoot}>
+                安装路径：{checkInfo.appRoot}
+              </div>
+            </div>
+          ) : (
+            <div className="text-[var(--dt-muted)] flex items-center gap-1.5">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <span>正在读取本地 Git 版本信息...</span>
+            </div>
+          )}
+        </div>
+
+        {/* Local changes warning */}
+        {checkInfo?.hasLocalChanges && (
+          <div
+            className="p-2.5 rounded-lg border flex items-start gap-2"
+            style={{
+              backgroundColor: 'var(--dt-warn-bg)',
+              borderColor: 'var(--dt-warn)',
+              color: 'var(--dt-text)',
+            }}
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--dt-warn)' }} />
+            <div>
+              检测到 DriveTree 安装目录存在未提交的本地修改。为防止更新时覆盖改动，自动更新已被保护性锁定；请先清理或提交后再更新。
+            </div>
+          </div>
+        )}
+
+        {/* Check result status */}
+        {checkInfo && !checkInfo.ok && (
+          <div
+            className="p-2.5 rounded-lg border flex items-start gap-2"
+            style={{
+              backgroundColor: 'var(--dt-danger-bg)',
+              borderColor: 'var(--dt-danger)',
+              color: 'var(--dt-text)',
+            }}
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--dt-danger)' }} />
+            <div className="break-all">{checkInfo.error || '检查更新失败'}</div>
+          </div>
+        )}
+
+        {checkInfo?.ok && checkInfo.behindCount === 0 && !updateResult?.needsRestart && (
+          <div
+            className="p-2.5 rounded-lg border flex items-center gap-2"
+            style={{
+              backgroundColor: 'var(--dt-drive-bg)',
+              borderColor: 'var(--dt-drive)',
+              color: 'var(--dt-text)',
+            }}
+          >
+            <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: 'var(--dt-drive)' }} />
+            <span>当前 DriveTree 已是 Git 最新版本，无需更新。</span>
+          </div>
+        )}
+
+        {checkInfo?.ok && checkInfo.behindCount > 0 && (
+          <div className="space-y-1.5">
+            <div className="font-medium flex items-center justify-between">
+              <span style={{ color: 'var(--dt-drive)' }}>
+                发现 {checkInfo.behindCount} 个待拉取的新提交：
+              </span>
+              <span className="text-[var(--dt-muted)] text-[11px]">更新将执行 git pull --ff-only 与重新构建</span>
+            </div>
+            <div className="max-h-44 overflow-y-auto dt-scroll rounded-lg border border-[var(--dt-border)] bg-[var(--dt-sidebar)] divide-y divide-[var(--dt-border)]">
+              {checkInfo.incomingCommits.map((c) => (
+                <div key={c.shortSha} className="px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                  <div className="min-w-0 flex items-center gap-2">
+                    <span className="font-mono px-1.5 py-0.5 rounded bg-[var(--dt-surface)] border border-[var(--dt-border)] text-[var(--dt-muted)] shrink-0">
+                      {c.shortSha}
+                    </span>
+                    <span className="truncate text-[var(--dt-text)] font-medium" title={c.subject}>
+                      {c.subject}
+                    </span>
+                  </div>
+                  <span className="text-[var(--dt-muted)] shrink-0">{c.relativeTime}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Update execution result */}
+        {updateResult && (
+          <div
+            className="p-2.5 rounded-lg border flex items-start gap-2"
+            style={{
+              backgroundColor: updateResult.ok ? 'var(--dt-drive-bg)' : 'var(--dt-danger-bg)',
+              borderColor: updateResult.ok ? 'var(--dt-drive)' : 'var(--dt-danger)',
+              color: 'var(--dt-text)',
+            }}
+          >
+            {updateResult.ok ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--dt-drive)' }} />
+            ) : (
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--dt-danger)' }} />
+            )}
+            <div className="space-y-0.5 break-all">
+              <div className="font-semibold">{updateResult.ok ? '更新成功' : '更新失败'}</div>
+              <div>{updateResult.error || updateResult.message}</div>
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[var(--dt-border)]">
+          <button
+            type="button"
+            disabled={updating}
+            onClick={onClose}
+            className="px-3 py-1.5 rounded-md border border-[var(--dt-border)] hover:bg-[var(--dt-hover)] disabled:opacity-45 cursor-pointer"
+          >
+            关闭
+          </button>
+
+          {canUpdate && (
+            <button
+              type="button"
+              disabled={updating || checking}
+              onClick={handlePerformUpdate}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md font-medium disabled:opacity-45 cursor-pointer"
+              style={{ backgroundColor: 'var(--dt-accent)', color: 'var(--dt-accent-fg)' }}
+            >
+              {updating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ArrowDownCircle className="w-3.5 h-3.5" />}
+              <span>{updating ? '正在拉取并构建...' : '一键更新并重新构建'}</span>
+            </button>
+          )}
+
+          {updateResult?.needsRestart && (
+            <button
+              type="button"
+              onClick={() => window.drivetree.app.relaunch()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md font-medium cursor-pointer text-white"
+              style={{ backgroundColor: 'var(--dt-drive)' }}
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+              <span>立即重启 DriveTree 生效</span>
+            </button>
+          )}
         </div>
       </div>
     </ModalShell>

@@ -208,6 +208,39 @@ export interface RepoTabData {
   assets: DvcAssetItem[];
 }
 
+export interface AppUpdateCommit {
+  shortSha: string;
+  subject: string;
+  relativeTime: string;
+}
+
+export interface AppUpdateCheckResult {
+  ok: boolean;
+  isGitRepo: boolean;
+  appRoot: string;
+  branch: string;
+  currentSha: string;
+  currentSubject: string;
+  currentDate: string;
+  remoteUrl: string;
+  behindCount: number;
+  aheadCount: number;
+  hasLocalChanges: boolean;
+  incomingCommits: AppUpdateCommit[];
+  error?: string;
+}
+
+export interface AppUpdatePerformResult {
+  ok: boolean;
+  updated: boolean;
+  oldSha: string;
+  newSha: string;
+  installedDeps: boolean;
+  needsRestart: boolean;
+  message: string;
+  error?: string;
+}
+
 export interface DriveTreeApi {
   windowControls: {
     minimize: () => Promise<void>;
@@ -259,6 +292,11 @@ export interface DriveTreeApi {
     freeLocalAsset: (cwd: string, dvcFilePath: string) => Promise<{ ok: boolean; message: string }>;
     getMetaAtCommit: (cwd: string, sha: string, dvcFilePath: string) => Promise<DvcFileMeta | null>;
     listAssets: (cwd: string, checkCloudStatus?: boolean) => Promise<DvcAssetItem[]>;
+  };
+  app: {
+    checkUpdate: () => Promise<AppUpdateCheckResult>;
+    performUpdate: () => Promise<AppUpdatePerformResult>;
+    relaunch: () => Promise<void>;
   };
   onTaskProgress: (callback: (event: TaskProgressEvent) => void) => () => void;
   onPushDetail: (callback: (detail: PushSessionDetail) => void) => () => void;

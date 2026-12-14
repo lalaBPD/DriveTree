@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Cloud, FolderGit2, GitBranch, Plus } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { AlertCircle, CheckCircle2, Cloud, FolderGit2, GitBranch, ListChecks, Plus, X } from 'lucide-react';
 import type {
   AppConfig,
+  AppUpdateCheckResult,
   CommandResult,
   GDriveCloneOptions,
   GDriveRemoteConfig,
@@ -19,11 +20,103 @@ import { DvcAssetsView } from './components/DvcAssetsView';
 import { StatusBar } from './components/StatusBar';
 import {
   AddRepoModal,
+  AppUpdateModal,
   DriveSettingsModal,
   MergeBranchModal,
   NewBranchModal,
   PushDetailsModal,
 } from './components/Modals';
+
+interface CompletionPopupItem {
+  id: string;
+  kind: 'push' | 'pull' | 'clone';
+  isError: boolean;
+  title: string;
+  repoName: string;
+  detail: string;
+  time: string;
+  showPushDetailBtn?: boolean;
+}
+
+function CornerPopupCard({
+  item,
+  onDismiss,
+  onOpenPushDetails,
+}: {
+  item: CompletionPopupItem;
+  onDismiss: (id: string) => void;
+  onOpenPushDetails: () => void;
+}) {
+  const [hovered, setHovered] = useState(false);
+
+  useEffect(() => {
+    if (hovered) return;
+    const t = setTimeout(() => onDismiss(item.id), 8000);
+    return () => clearTimeout(t);
+  }, [hovered, item.id, onDismiss]);
+
+  return (
+    <div
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      className="w-80 sm:w-96 rounded-xl border shadow-2xl p-3 text-xs bg-[var(--dt-surface)] text-[var(--dt-text)] space-y-2 transition-all"
+      style={{
+        borderColor: item.isError ? 'var(--dt-danger)' : 'var(--dt-drive)',
+      }}
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex items-start gap-2 min-w-0">
+          {item.isError ? (
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--dt-danger)' }} />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--dt-drive)' }} />
+          )}
+          <div className="min-w-0">
+            <div className="font-semibold text-[var(--dt-text)] truncate">{item.title}</div>
+            <div className="text-[11px] text-[var(--dt-muted)] font-mono truncate">
+              {item.repoName} · {item.time}
+            </div>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => onDismiss(item.id)}
+          title="关闭通知"
+          className="p-0.5 rounded hover:bg-[var(--dt-hover)] text-[var(--dt-muted)] cursor-pointer shrink-0"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+
+      <div className="text-[11px] text-[var(--dt-text)]/90 break-words line-clamp-3 leading-relaxed">
+        {item.detail}
+      </div>
+
+      <div className="flex items-center justify-end gap-2 pt-0.5">
+        {item.showPushDetailBtn && (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenPushDetails();
+              onDismiss(item.id);
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--dt-border)] bg-[var(--dt-elevated)] hover:bg-[var(--dt-hover)] text-[11px] font-medium cursor-pointer"
+          >
+            <ListChecks className="w-3 h-3" />
+            <span>查看推送明细</span>
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => onDismiss(item.id)}
+          className="px-2.5 py-1 rounded border border-[var(--dt-border)] hover:bg-[var(--dt-hover)] text-[11px] text-[var(--dt-muted)] cursor-pointer"
+        >
+          知道了
+        </button>
+      </div>
+    </div>
+  );
+}
 
 export default function App() {
   const [config, setConfig] = useState<AppConfig>({
@@ -45,7 +138,23 @@ export default function App() {
   const [showMergeBranch, setShowMergeBranch] = useState(false);
   const [showDriveSettings, setShowDriveSettings] = useState(false);
   const [showPushDetails, setShowPushDetails] = useState(false);
+  const [showAppUpdate, setShowAppUpdate] = useState(false);
+  const [appUpdateCheck, setAppUpdateCheck] = useState<AppUpdateCheckResult | null>(null);
   const [pushHistory, setPushHistory] = useState<PushSessionDetail[]>([]);
+  const [completionPopups, setCompletionPopups] = useState<CompletionPopupItem[]>([]);
+
+  const addCompletionPopup = useCallback(
+    (entry: Omit<CompletionPopupItem, 'id' | 'time'>) => {
+      const id = `${entry.kind}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const time = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      setCompletionPopups((prev) => [{ ...entry, id, time }, ...prev].slice(0, 3));
+    },
+    []
+  );
+
+  const dismissPopup = useCallback((id: string) => {
+    setCompletionPopups((prev) => prev.filter((p) => p.id !== id));
+  }, []);
 
   const showToast = useCallback((text: string, isError = false) => {
     setToast({ text, isError });
@@ -79,6 +188,10 @@ export default function App() {
         if (r !== cfg.activeRepo) loadRepo(r, false);
       }
     });
+
+    window.drivetree.app.checkUpdate()
+      .then((res) => setAppUpdateCheck(res))
+      .catch(() => undefined);
 
     const unsubProgress = window.drivetree.onTaskProgress((ev) => {
       setProgress((prev) => ({
@@ -159,16 +272,32 @@ export default function App() {
   async function runAction(
     fn: () => Promise<CommandResult>,
     successMsg: string,
-    refreshAfter = true
+    refreshAfter = true,
+    notifyKind?: 'push' | 'pull'
   ) {
     if (!activeRepoPath) return;
+    const repoName = activeData?.summary.name || activeRepoPath.split(/[\\/]/).filter(Boolean).pop() || activeRepoPath;
     setBusy(true);
     try {
       const res = await fn();
       if (res.stdout.trim()) setLogs((p) => [...p.slice(-200), res.stdout.trim()]);
       if (res.stderr.trim()) setLogs((p) => [...p.slice(-200), res.stderr.trim()]);
 
-      if (res.code !== 0) {
+      if (notifyKind) {
+        const isErr = res.code !== 0;
+        addCompletionPopup({
+          kind: notifyKind,
+          isError: isErr,
+          title: isErr
+            ? (notifyKind === 'push' ? '推送失败' : '拉取失败')
+            : (notifyKind === 'push' ? '推送已完成' : '拉取已完成'),
+          repoName,
+          detail: isErr
+            ? (res.stderr.trim() || res.stdout.trim() || '操作执行失败，请查看右下角日志')
+            : successMsg,
+          showPushDetailBtn: notifyKind === 'push',
+        });
+      } else if (res.code !== 0) {
         showToast(res.stderr.trim() || res.stdout.trim() || '操作执行失败，请查看右下角日志', true);
       } else {
         showToast(successMsg);
@@ -177,7 +306,19 @@ export default function App() {
         await loadRepo(activeRepoPath, false);
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), true);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (notifyKind) {
+        addCompletionPopup({
+          kind: notifyKind,
+          isError: true,
+          title: notifyKind === 'push' ? '推送异常' : '拉取异常',
+          repoName,
+          detail: msg,
+          showPushDetailBtn: notifyKind === 'push',
+        });
+      } else {
+        showToast(msg, true);
+      }
     } finally {
       setBusy(false);
     }
@@ -194,6 +335,7 @@ export default function App() {
         repoSummaries={summaryMap}
         activeDvcInfo={activeData?.dvcInfo ?? null}
         theme={config.theme}
+        updateBehindCount={appUpdateCheck?.ok ? appUpdateCheck.behindCount : 0}
         onSelectRepo={async (p) => {
           await updateAndSaveConfig({ activeRepo: p });
           if (!repoDataMap[p]) await loadRepo(p, false);
@@ -201,6 +343,7 @@ export default function App() {
         onCloseRepo={closeRepoTab}
         onOpenRepoModal={() => setShowAddRepo(true)}
         onOpenDriveSettings={() => setShowDriveSettings(true)}
+        onOpenAppUpdate={() => setShowAppUpdate(true)}
         onToggleTheme={() =>
           updateAndSaveConfig({ theme: config.theme === 'dark' ? 'light' : 'dark' })
         }
@@ -214,22 +357,26 @@ export default function App() {
         onPull={(syncDvc, dvcOnly) => {
           if (!activeRepoPath) return;
           if (dvcOnly) {
-            runAction(() => window.drivetree.dvc.pull(activeRepoPath), '已从 Google Drive 拉取 DVC 大文件');
+            runAction(() => window.drivetree.dvc.pull(activeRepoPath), '已从 Google Drive 拉取 DVC 大文件', true, 'pull');
           } else {
             runAction(
               () => window.drivetree.git.pull(activeRepoPath, syncDvc),
-              syncDvc ? 'Git + Google Drive 拉取完成' : 'Git 拉取完成'
+              syncDvc ? 'Git + Google Drive 拉取完成' : 'Git 拉取完成',
+              true,
+              'pull'
             );
           }
         }}
         onPush={(syncDvc, dvcOnly) => {
           if (!activeRepoPath) return;
           if (dvcOnly) {
-            runAction(() => window.drivetree.dvc.push(activeRepoPath), '已上传 DVC 大文件到 Google Drive');
+            runAction(() => window.drivetree.dvc.push(activeRepoPath), '已上传 DVC 大文件到 Google Drive', true, 'push');
           } else {
             runAction(
               () => window.drivetree.git.push(activeRepoPath, syncDvc),
-              syncDvc ? 'Git + Google Drive 推送完成' : 'Git 推送完成'
+              syncDvc ? 'Git + Google Drive 推送完成' : 'Git 推送完成',
+              true,
+              'push'
             );
           }
         }}
@@ -324,7 +471,9 @@ export default function App() {
                   onPullDvcTarget={(dvcFilePath) =>
                     runAction(
                       () => window.drivetree.dvc.pull(activeRepoPath, [dvcFilePath]),
-                      `已从 Google Drive 拉取 ${dvcFilePath}`
+                      `已从 Google Drive 拉取 ${dvcFilePath}`,
+                      true,
+                      'pull'
                     )
                   }
                 />
@@ -362,7 +511,9 @@ export default function App() {
                       if (hasRemote) {
                         await runAction(
                           () => window.drivetree.git.push(activeRepoPath, true),
-                          '已自动推送到远端与 Google Drive'
+                          '已自动推送到远端与 Google Drive',
+                          true,
+                          'push'
                         );
                       }
                     }
@@ -385,12 +536,14 @@ export default function App() {
                     }
                   }}
                   onPullAll={() =>
-                    runAction(() => window.drivetree.dvc.pull(activeRepoPath), '已从 Google Drive 下载全部大文件')
+                    runAction(() => window.drivetree.dvc.pull(activeRepoPath), '已从 Google Drive 下载全部大文件', true, 'pull')
                   }
                   onPullTarget={(dvcFilePath) =>
                     runAction(
                       () => window.drivetree.dvc.pull(activeRepoPath, [dvcFilePath]),
-                      `已从 Google Drive 下载 ${dvcFilePath}`
+                      `已从 Google Drive 下载 ${dvcFilePath}`,
+                      true,
+                      'pull'
                     )
                   }
                   onFreeLocalSpace={async (dvcFilePath) => {
@@ -449,37 +602,75 @@ export default function App() {
             }
           }}
           onClone={async (url, targetDir, pullDvc) => {
+            const repoName = targetDir.split(/[\\/]/).filter(Boolean).pop() || targetDir;
             setBusy(true);
             try {
               const res = await window.drivetree.repo.cloneRepo(url, targetDir, pullDvc);
               if (res.code !== 0) {
-                showToast(res.stderr || '克隆失败', true);
+                addCompletionPopup({
+                  kind: 'clone',
+                  isError: true,
+                  title: '克隆失败',
+                  repoName,
+                  detail: res.stderr || res.stdout || '克隆失败',
+                });
               } else {
-                showToast('克隆完成');
+                addCompletionPopup({
+                  kind: 'clone',
+                  isError: false,
+                  title: '克隆已完成',
+                  repoName,
+                  detail: `已克隆至 ${targetDir}`,
+                });
                 await openRepoTab(targetDir);
               }
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
               setLogs((prev) => [...prev.slice(-200), `[克隆异常] ${msg}`]);
-              showToast(msg, true);
+              addCompletionPopup({
+                kind: 'clone',
+                isError: true,
+                title: '克隆异常',
+                repoName,
+                detail: msg,
+              });
             } finally {
               setBusy(false);
             }
           }}
           onCloneFromGDrive={async (options: GDriveCloneOptions) => {
+            const repoName = options.targetDir.split(/[\\/]/).filter(Boolean).pop() || options.targetDir;
             setBusy(true);
             try {
               const res = await window.drivetree.repo.cloneFromGDrive(options);
               if (res.code !== 0) {
-                showToast(res.stderr || '从 Google Drive 克隆失败', true);
+                addCompletionPopup({
+                  kind: 'clone',
+                  isError: true,
+                  title: '云端克隆失败',
+                  repoName,
+                  detail: res.stderr || res.stdout || '从 Google Drive 克隆失败',
+                });
               } else {
-                showToast('已从 Google Drive 克隆并同步完成');
+                addCompletionPopup({
+                  kind: 'clone',
+                  isError: false,
+                  title: '云端克隆已完成',
+                  repoName,
+                  detail: `已从 Google Drive 还原并同步至 ${options.targetDir}`,
+                });
                 await openRepoTab(options.targetDir);
               }
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
               setLogs((prev) => [...prev.slice(-200), `[Google Drive 克隆异常] ${msg}`]);
-              showToast(msg, true);
+              addCompletionPopup({
+                kind: 'clone',
+                isError: true,
+                title: '云端克隆异常',
+                repoName,
+                detail: msg,
+              });
             } finally {
               setBusy(false);
             }
@@ -563,8 +754,30 @@ export default function App() {
         />
       )}
 
+      {showAppUpdate && (
+        <AppUpdateModal
+          initialCheck={appUpdateCheck}
+          onCheckResult={(res) => setAppUpdateCheck(res)}
+          onClose={() => setShowAppUpdate(false)}
+        />
+      )}
+
+      {/* Bottom-Right Completion Popups */}
+      {completionPopups.length > 0 && (
+        <div className="fixed bottom-12 right-4 z-50 flex flex-col gap-2 pointer-events-auto">
+          {completionPopups.map((item) => (
+            <CornerPopupCard
+              key={item.id}
+              item={item}
+              onDismiss={dismissPopup}
+              onOpenPushDetails={() => setShowPushDetails(true)}
+            />
+          ))}
+        </div>
+      )}
+
       {/* Toast */}
-      {toast && (
+      {toast && completionPopups.length === 0 && (
         <div
           className="fixed bottom-11 right-4 px-3.5 py-2 rounded-lg shadow-xl border text-xs font-medium z-50 flex items-center gap-2"
           style={{

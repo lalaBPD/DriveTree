@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import * as appUpdateService from '../electron/services/appUpdateService';
 import * as dvcService from '../electron/services/dvcService';
 import * as gitService from '../electron/services/gitService';
 import { resolveDvcCommand, runCommand } from '../electron/services/runner';
@@ -446,6 +447,64 @@ test('ensureDirExists safely handles drive roots without EPERM and creates neste
     const nested = path.join(baseTmp, 'a', 'b', 'c');
     gitService.ensureDirExists(nested);
     assert.equal(fs.existsSync(nested), true);
+  } finally {
+    fs.rmSync(baseTmp, { recursive: true, force: true });
+  }
+});
+
+test('checkAppUpdate and performAppUpdate detect incoming commits, guard dirty trees, and fast-forward', async () => {
+  const baseTmp = fs.realpathSync.native(
+    fs.mkdtempSync(path.join(os.tmpdir(), 'drivetree-app-update-'))
+  );
+  const bareOrigin = path.join(baseTmp, 'origin.git');
+  const upstreamDev = path.join(baseTmp, 'upstream-dev');
+  const localApp = path.join(baseTmp, 'local-app');
+
+  try {
+    await runCommand('git', ['init', '--bare', '-b', 'main', bareOrigin]);
+    await gitService.cloneRepo(bareOrigin, upstreamDev);
+    await runCommand('git', ['config', 'user.name', 'DriveTree Test'], { cwd: upstreamDev });
+    await runCommand('git', ['config', 'user.email', 'test@drivetree.local'], { cwd: upstreamDev });
+
+    fs.writeFileSync(path.join(upstreamDev, 'app.txt'), 'v1\n');
+    await gitService.stageFiles(upstreamDev, ['app.txt']);
+    await gitService.commitChanges(upstreamDev, 'chore: v1 release');
+    await runCommand('git', ['push', '-u', 'origin', 'main'], { cwd: upstreamDev });
+
+    await gitService.cloneRepo(bareOrigin, localApp);
+    const upToDate = await appUpdateService.checkAppUpdate(localApp);
+    assert.equal(upToDate.ok, true, upToDate.error);
+    assert.equal(upToDate.behindCount, 0);
+    assert.equal(upToDate.hasLocalChanges, false);
+
+    // Push a newer commit from upstreamDev
+    fs.writeFileSync(path.join(upstreamDev, 'app.txt'), 'v2\n');
+    await gitService.stageFiles(upstreamDev, ['app.txt']);
+    await gitService.commitChanges(upstreamDev, 'feat: v2 update');
+    await runCommand('git', ['push', 'origin', 'main'], { cwd: upstreamDev });
+
+    const checkV2 = await appUpdateService.checkAppUpdate(localApp);
+    assert.equal(checkV2.ok, true, checkV2.error);
+    assert.equal(checkV2.behindCount, 1);
+    assert.equal(checkV2.incomingCommits.length, 1);
+    assert.equal(checkV2.incomingCommits[0].subject, 'feat: v2 update');
+
+    // Dirty tree guard
+    fs.writeFileSync(path.join(localApp, 'dirty.txt'), 'temp change');
+    const blocked = await appUpdateService.performAppUpdate(localApp, { skipBuild: true });
+    assert.equal(blocked.ok, false);
+    fs.rmSync(path.join(localApp, 'dirty.txt'), { force: true });
+
+    // Clean fast-forward update
+    const updated = await appUpdateService.performAppUpdate(localApp, { skipBuild: true });
+    assert.equal(updated.ok, true, updated.error);
+    assert.equal(updated.updated, true);
+    assert.notEqual(updated.oldSha, updated.newSha);
+    assert.equal(fs.readFileSync(path.join(localApp, 'app.txt'), 'utf-8').trim(), 'v2');
+
+    const afterCheck = await appUpdateService.checkAppUpdate(localApp);
+    assert.equal(afterCheck.ok, true);
+    assert.equal(afterCheck.behindCount, 0);
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });
   }

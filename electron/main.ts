@@ -1,6 +1,7 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Notification, shell } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
+import * as appUpdateService from './services/appUpdateService';
 import * as dvcService from './services/dvcService';
 import * as gitService from './services/gitService';
 import { clearDvcCache } from './services/runner';
@@ -28,6 +29,21 @@ function emitProgress(event: TaskProgressEvent) {
 function emitPushDetail(detail: PushSessionDetail) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('push:detail', detail);
+  }
+}
+
+function showDesktopNotification(title: string, body: string) {
+  try {
+    if (!Notification.isSupported()) return;
+    const iconFile = path.join(__dirname, '..', 'build', 'icon.ico');
+    const notification = new Notification({
+      title,
+      body: body.length > 200 ? `${body.slice(0, 197)}...` : body,
+      ...(fs.existsSync(iconFile) ? { icon: iconFile } : {}),
+    });
+    notification.show();
+  } catch {
+    // ignore OS notification failures
   }
 }
 
@@ -219,36 +235,48 @@ function registerIpc() {
   ipcMain.handle('repo:clone', async (_e, url: string, targetDir: string, pullDvc: boolean): Promise<CommandResult> => {
     const cfg = getAppCfg();
     const taskId = `clone-${Date.now()}`;
-    return runTrackedIpcTask(taskId, '克隆异常', async () => {
-      emitProgress({ taskId, label: '正在克隆 Git 仓库...', stage: 'start' });
-      const cloneRes = await gitService.cloneRepo(url, targetDir, makeOutputEmitter(taskId, '正在克隆仓库...'));
-      if (cloneRes.code !== 0) {
-        emitProgress({ taskId, label: '克隆失败', stage: 'error', percent: 100, message: cloneRes.stderr });
+    const repoName = path.basename(targetDir) || targetDir;
+    return runTrackedIpcTask(
+      taskId,
+      '克隆异常',
+      async () => {
+        emitProgress({ taskId, label: '正在克隆 Git 仓库...', stage: 'start' });
+        const cloneRes = await gitService.cloneRepo(url, targetDir, makeOutputEmitter(taskId, '正在克隆仓库...'));
+        if (cloneRes.code !== 0) {
+          emitProgress({ taskId, label: '克隆失败', stage: 'error', percent: 100, message: cloneRes.stderr });
+          showDesktopNotification(`DriveTree · 克隆失败 (${repoName})`, cloneRes.stderr || 'Git 克隆失败');
+          return cloneRes;
+        }
+
+        if (pullDvc && fs.existsSync(path.join(targetDir, '.dvc'))) {
+          emitProgress({ taskId, label: '检测到 DVC 配置，正在同步大文件...', stage: 'progress', percent: 55 });
+          await dvcService.installDvcHooks(targetDir, undefined, cfg.customDvcPath).catch(() => undefined);
+          const dvcRes = await dvcService.dvcPull(
+            targetDir,
+            undefined,
+            makeOutputEmitter(taskId, '正在从 Google Drive 拉取大文件...'),
+            cfg.customDvcPath
+          );
+          emitProgress({
+            taskId,
+            label: dvcRes.code === 0 ? '克隆与大文件拉取完成' : 'Git 已克隆，DVC 拉取异常',
+            stage: dvcRes.code === 0 ? 'done' : 'error',
+            percent: 100,
+            message: dvcRes.stderr || dvcRes.stdout,
+          });
+          showDesktopNotification(
+            dvcRes.code === 0 ? `DriveTree · 克隆已完成 (${repoName})` : `DriveTree · DVC 拉取异常 (${repoName})`,
+            dvcRes.code === 0 ? 'Git 仓库与 DVC 大文件已同步到本地。' : (dvcRes.stderr || dvcRes.stdout || 'DVC 大文件拉取失败')
+          );
+          return dvcRes;
+        }
+
+        emitProgress({ taskId, label: '克隆完成', stage: 'done', percent: 100 });
+        showDesktopNotification(`DriveTree · 克隆已完成 (${repoName})`, `已克隆至 ${targetDir}`);
         return cloneRes;
-      }
-
-      if (pullDvc && fs.existsSync(path.join(targetDir, '.dvc'))) {
-        emitProgress({ taskId, label: '检测到 DVC 配置，正在同步大文件...', stage: 'progress', percent: 55 });
-        await dvcService.installDvcHooks(targetDir, undefined, cfg.customDvcPath).catch(() => undefined);
-        const dvcRes = await dvcService.dvcPull(
-          targetDir,
-          undefined,
-          makeOutputEmitter(taskId, '正在从 Google Drive 拉取大文件...'),
-          cfg.customDvcPath
-        );
-        emitProgress({
-          taskId,
-          label: dvcRes.code === 0 ? '克隆与大文件拉取完成' : 'Git 已克隆，DVC 拉取异常',
-          stage: dvcRes.code === 0 ? 'done' : 'error',
-          percent: 100,
-          message: dvcRes.stderr || dvcRes.stdout,
-        });
-        return dvcRes;
-      }
-
-      emitProgress({ taskId, label: '克隆完成', stage: 'done', percent: 100 });
-      return cloneRes;
-    });
+      },
+      (msg) => showDesktopNotification(`DriveTree · 克隆异常 (${repoName})`, msg)
+    );
   });
 
   ipcMain.handle('repo:listGDriveRepos', async (_e, options: GDriveCloneAuthOptions) => {
@@ -259,29 +287,39 @@ function registerIpc() {
   ipcMain.handle('repo:cloneFromGDrive', async (_e, options: GDriveCloneOptions): Promise<CommandResult> => {
     const cfg = getAppCfg();
     const taskId = `clone-gdrive-${Date.now()}`;
-    return runTrackedIpcTask(taskId, '从 Google Drive 克隆失败', async () => {
-      emitProgress({ taskId, label: '正在准备从 Google Drive 克隆...', stage: 'start', percent: 5 });
+    const repoName = path.basename(options.targetDir) || options.targetDir;
+    return runTrackedIpcTask(
+      taskId,
+      '从 Google Drive 克隆失败',
+      async () => {
+        emitProgress({ taskId, label: '正在准备从 Google Drive 克隆...', stage: 'start', percent: 5 });
 
-      const res = await dvcService.cloneFromGDrive(
-        options,
-        {
-          onStage: (label, percent) => {
-            emitProgress({ taskId, label, stage: 'progress', percent });
+        const res = await dvcService.cloneFromGDrive(
+          options,
+          {
+            onStage: (label, percent) => {
+              emitProgress({ taskId, label, stage: 'progress', percent });
+            },
+            onOutput: makeOutputEmitter(taskId, '从 Google Drive 克隆...'),
           },
-          onOutput: makeOutputEmitter(taskId, '从 Google Drive 克隆...'),
-        },
-        cfg.customDvcPath
-      );
+          cfg.customDvcPath
+        );
 
-      emitProgress({
-        taskId,
-        label: res.code === 0 ? 'Google Drive 仓库克隆完成' : '从 Google Drive 克隆失败',
-        stage: res.code === 0 ? 'done' : 'error',
-        percent: 100,
-        message: res.stderr || res.stdout,
-      });
-      return res;
-    });
+        emitProgress({
+          taskId,
+          label: res.code === 0 ? 'Google Drive 仓库克隆完成' : '从 Google Drive 克隆失败',
+          stage: res.code === 0 ? 'done' : 'error',
+          percent: 100,
+          message: res.stderr || res.stdout,
+        });
+        showDesktopNotification(
+          res.code === 0 ? `DriveTree · 云端克隆已完成 (${repoName})` : `DriveTree · 云端克隆失败 (${repoName})`,
+          res.code === 0 ? `已还原 Git 历史并同步至 ${options.targetDir}` : (res.stderr || res.stdout || '克隆失败')
+        );
+        return res;
+      },
+      (msg) => showDesktopNotification(`DriveTree · 云端克隆异常 (${repoName})`, msg)
+    );
   });
 
   ipcMain.handle('repo:setOriginRemote', (_e, cwd: string, url: string) =>
@@ -346,70 +384,89 @@ function registerIpc() {
   ipcMain.handle('git:pull', async (_e, cwd: string, syncDvc: boolean) => {
     const cfg = getAppCfg();
     const taskId = `pull-${Date.now()}`;
-    return runTrackedIpcTask(taskId, '拉取失败', async () => {
-      const [summary, dvcInfo] = await Promise.all([
-        gitService.getRepoSummary(cwd),
-        fs.existsSync(path.join(cwd, '.dvc'))
-          ? dvcService.getDvcInfo(cwd, cfg.customDvcPath)
-          : Promise.resolve(null),
-      ]);
-      const hasGDriveRemote = Boolean(dvcInfo?.remotes.some((r) => r.isGDrive));
+    const repoName = path.basename(cwd) || cwd;
+    return runTrackedIpcTask(
+      taskId,
+      '拉取失败',
+      async () => {
+        const [summary, dvcInfo] = await Promise.all([
+          gitService.getRepoSummary(cwd),
+          fs.existsSync(path.join(cwd, '.dvc'))
+            ? dvcService.getDvcInfo(cwd, cfg.customDvcPath)
+            : Promise.resolve(null),
+        ]);
+        const hasGDriveRemote = Boolean(dvcInfo?.remotes.some((r) => r.isGDrive));
 
-      if (summary.remotes.length === 0 && hasGDriveRemote) {
-        emitProgress({ taskId, label: '正在从 Google Drive 拉取 Git 仓库包...', stage: 'start', percent: 15 });
-        const bundleRes = await dvcService.pullGitBundleFromGDrive(
-          cwd,
-          makeOutputEmitter(taskId, '正在从 Google Drive 拉取 Git 历史...'),
-          cfg.customDvcPath
-        );
-        if (bundleRes.code !== 0) {
-          emitProgress({ taskId, label: 'Google Drive Git 拉取失败', stage: 'error', percent: 100, message: bundleRes.stderr });
+        if (summary.remotes.length === 0 && hasGDriveRemote) {
+          emitProgress({ taskId, label: '正在从 Google Drive 拉取 Git 仓库包...', stage: 'start', percent: 15 });
+          const bundleRes = await dvcService.pullGitBundleFromGDrive(
+            cwd,
+            makeOutputEmitter(taskId, '正在从 Google Drive 拉取 Git 历史...'),
+            cfg.customDvcPath
+          );
+          if (bundleRes.code !== 0) {
+            emitProgress({ taskId, label: 'Google Drive Git 拉取失败', stage: 'error', percent: 100, message: bundleRes.stderr });
+            showDesktopNotification(`DriveTree · 拉取失败 (${repoName})`, bundleRes.stderr || '从 Google Drive 拉取 Git 历史失败');
+            return bundleRes;
+          }
+          if (syncDvc) {
+            emitProgress({ taskId, label: '正在从 Google Drive 拉取 DVC 大文件...', stage: 'progress', percent: 60 });
+            const dvcRes = await dvcService.dvcPull(cwd, undefined, makeOutputEmitter(taskId, '正在下载大文件...'), cfg.customDvcPath);
+            emitProgress({
+              taskId,
+              label: dvcRes.code === 0 ? 'Google Drive 全量拉取完成' : 'DVC 大文件拉取失败',
+              stage: dvcRes.code === 0 ? 'done' : 'error',
+              percent: 100,
+              message: dvcRes.stderr || dvcRes.stdout,
+            });
+            showDesktopNotification(
+              dvcRes.code === 0 ? `DriveTree · 拉取已完成 (${repoName})` : `DriveTree · 拉取失败 (${repoName})`,
+              dvcRes.code === 0 ? '已完成 Git 历史与 Google Drive 大文件拉取。' : (dvcRes.stderr || dvcRes.stdout || 'DVC 大文件拉取失败')
+            );
+            return dvcRes;
+          }
+          emitProgress({ taskId, label: '已从 Google Drive 拉取 Git 历史', stage: 'done', percent: 100 });
+          showDesktopNotification(`DriveTree · 拉取已完成 (${repoName})`, '已从 Google Drive 拉取最新 Git 历史。');
           return bundleRes;
         }
-        if (syncDvc) {
-          emitProgress({ taskId, label: '正在从 Google Drive 拉取 DVC 大文件...', stage: 'progress', percent: 60 });
-          const dvcRes = await dvcService.dvcPull(cwd, undefined, makeOutputEmitter(taskId, '正在下载大文件...'), cfg.customDvcPath);
-          emitProgress({
-            taskId,
-            label: dvcRes.code === 0 ? 'Google Drive 全量拉取完成' : 'DVC 大文件拉取失败',
-            stage: dvcRes.code === 0 ? 'done' : 'error',
-            percent: 100,
-            message: dvcRes.stderr || dvcRes.stdout,
-          });
-          return dvcRes;
-        }
-        emitProgress({ taskId, label: '已从 Google Drive 拉取 Git 历史', stage: 'done', percent: 100 });
-        return bundleRes;
-      }
 
-      emitProgress({ taskId, label: '正在从 Git 远端拉取代码与指针...', stage: 'start' });
-      const gitRes = await gitService.pullRemote(cwd, makeOutputEmitter(taskId, '正在执行 git pull...'));
-      if (gitRes.code !== 0) {
-        emitProgress({ taskId, label: 'Git 拉取失败', stage: 'error', percent: 100, message: gitRes.stderr });
-        return gitRes;
-      }
-      if (syncDvc && fs.existsSync(path.join(cwd, '.dvc'))) {
-        if (dvcInfo && dvcInfo.remotes.length > 0) {
-          emitProgress({ taskId, label: '正在从 Google Drive 拉取大文件...', stage: 'progress', percent: 50 });
-          const dvcRes = await dvcService.dvcPull(cwd, undefined, makeOutputEmitter(taskId, '正在从 Google Drive 下载...'), cfg.customDvcPath);
-          emitProgress({
-            taskId,
-            label: dvcRes.code === 0 ? 'Git + Google Drive 拉取完成' : 'DVC 拉取失败',
-            stage: dvcRes.code === 0 ? 'done' : 'error',
-            percent: 100,
-            message: dvcRes.stderr || dvcRes.stdout,
-          });
-          return dvcRes;
+        emitProgress({ taskId, label: '正在从 Git 远端拉取代码与指针...', stage: 'start' });
+        const gitRes = await gitService.pullRemote(cwd, makeOutputEmitter(taskId, '正在执行 git pull...'));
+        if (gitRes.code !== 0) {
+          emitProgress({ taskId, label: 'Git 拉取失败', stage: 'error', percent: 100, message: gitRes.stderr });
+          showDesktopNotification(`DriveTree · 拉取失败 (${repoName})`, gitRes.stderr || 'Git 拉取失败');
+          return gitRes;
         }
-      }
-      emitProgress({ taskId, label: '拉取完成', stage: 'done', percent: 100 });
-      return gitRes;
-    });
+        if (syncDvc && fs.existsSync(path.join(cwd, '.dvc'))) {
+          if (dvcInfo && dvcInfo.remotes.length > 0) {
+            emitProgress({ taskId, label: '正在从 Google Drive 拉取大文件...', stage: 'progress', percent: 50 });
+            const dvcRes = await dvcService.dvcPull(cwd, undefined, makeOutputEmitter(taskId, '正在从 Google Drive 下载...'), cfg.customDvcPath);
+            emitProgress({
+              taskId,
+              label: dvcRes.code === 0 ? 'Git + Google Drive 拉取完成' : 'DVC 拉取失败',
+              stage: dvcRes.code === 0 ? 'done' : 'error',
+              percent: 100,
+              message: dvcRes.stderr || dvcRes.stdout,
+            });
+            showDesktopNotification(
+              dvcRes.code === 0 ? `DriveTree · 拉取已完成 (${repoName})` : `DriveTree · DVC 拉取失败 (${repoName})`,
+              dvcRes.code === 0 ? 'Git 代码与 Google Drive 大文件已同步。' : (dvcRes.stderr || dvcRes.stdout || 'DVC 拉取失败')
+            );
+            return dvcRes;
+          }
+        }
+        emitProgress({ taskId, label: '拉取完成', stage: 'done', percent: 100 });
+        showDesktopNotification(`DriveTree · 拉取已完成 (${repoName})`, 'Git 代码与指针已拉取至最新。');
+        return gitRes;
+      },
+      (msg) => showDesktopNotification(`DriveTree · 拉取异常 (${repoName})`, msg)
+    );
   });
 
   ipcMain.handle('git:push', async (_e, cwd: string, syncDvc: boolean) => {
     const cfg = getAppCfg();
     const taskId = `push-${Date.now()}`;
+    const repoName = path.basename(cwd) || cwd;
     let activeSession: PushSessionDetail | null = null;
     return runTrackedIpcTask(
       taskId,
@@ -514,6 +571,7 @@ function registerIpc() {
             session.summaryMessage = dvcRes.stderr || dvcRes.stdout || 'Google Drive 上传失败';
             emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
             emitProgress({ taskId, label: 'Google Drive 上传失败，已中止 Git 推送以防断链', stage: 'error', percent: 100, message: dvcRes.stderr || dvcRes.stdout });
+            showDesktopNotification(`DriveTree · 推送失败 (${repoName})`, session.summaryMessage);
             return dvcRes;
           }
         }
@@ -549,6 +607,7 @@ function registerIpc() {
               session.summaryMessage = bundleRes.stderr || 'Git 仓库包上传 Google Drive 失败';
               emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
               emitProgress({ taskId, label: 'Git 仓库包上传失败', stage: 'error', percent: 100, message: bundleRes.stderr });
+              showDesktopNotification(`DriveTree · 推送失败 (${repoName})`, session.summaryMessage);
               return bundleRes;
             }
 
@@ -568,6 +627,7 @@ function registerIpc() {
             session.summaryMessage = 'Google Drive 全量推送完成（DVC 大文件 + Git 历史代码包均已同步）';
             emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
             emitProgress({ taskId, label: session.summaryMessage, stage: 'done', percent: 100, message: bundleRes.stdout });
+            showDesktopNotification(`DriveTree · 推送已完成 (${repoName})`, session.summaryMessage);
             return bundleRes;
           }
 
@@ -577,6 +637,7 @@ function registerIpc() {
           session.summaryMessage = errMsg;
           emitPushDetail({ ...session, dvcFiles: session.dvcFiles.map((f) => ({ ...f })) });
           emitProgress({ taskId, label: errMsg, stage: 'error', percent: 100, message: errMsg });
+          showDesktopNotification(`DriveTree · 推送失败 (${repoName})`, errMsg);
           return { code: 1, stdout: '', stderr: errMsg };
         }
 
@@ -597,6 +658,10 @@ function registerIpc() {
           percent: 100,
           message: gitRes.stderr || gitRes.stdout,
         });
+        showDesktopNotification(
+          gitRes.code === 0 ? `DriveTree · 推送已完成 (${repoName})` : `DriveTree · 推送失败 (${repoName})`,
+          session.summaryMessage
+        );
         return gitRes;
       },
       (msg) => {
@@ -606,6 +671,7 @@ function registerIpc() {
           activeSession.summaryMessage = msg;
           emitPushDetail({ ...activeSession, dvcFiles: activeSession.dvcFiles.map((f) => ({ ...f })) });
         }
+        showDesktopNotification(`DriveTree · 推送异常 (${repoName})`, msg);
       }
     );
   });
@@ -683,6 +749,7 @@ function registerIpc() {
   ipcMain.handle('dvc:push', async (_e, cwd: string, targets?: string[]) => {
     const cfg = getAppCfg();
     const taskId = `dvc-push-${Date.now()}`;
+    const repoName = path.basename(cwd) || cwd;
     let activeSession: PushSessionDetail | null = null;
     return runTrackedIpcTask(
       taskId,
@@ -763,6 +830,10 @@ function registerIpc() {
           percent: 100,
           message: res.stderr || res.stdout,
         });
+        showDesktopNotification(
+          res.code === 0 ? `DriveTree · DVC 推送已完成 (${repoName})` : `DriveTree · DVC 推送失败 (${repoName})`,
+          session.summaryMessage
+        );
         return res;
       },
       (msg) => {
@@ -772,6 +843,7 @@ function registerIpc() {
           activeSession.summaryMessage = msg;
           emitPushDetail({ ...activeSession, dvcFiles: activeSession.dvcFiles.map((f) => ({ ...f })) });
         }
+        showDesktopNotification(`DriveTree · DVC 推送异常 (${repoName})`, msg);
       }
     );
   });
@@ -779,18 +851,28 @@ function registerIpc() {
   ipcMain.handle('dvc:pull', async (_e, cwd: string, targets?: string[]) => {
     const cfg = getAppCfg();
     const taskId = `dvc-pull-${Date.now()}`;
-    return runTrackedIpcTask(taskId, 'Google Drive 下载失败', async () => {
-      emitProgress({ taskId, label: '正在从 Google Drive 下载大文件...', stage: 'start' });
-      const res = await dvcService.dvcPull(cwd, targets, makeOutputEmitter(taskId, '正在从 Google Drive 下载...'), cfg.customDvcPath);
-      emitProgress({
-        taskId,
-        label: res.code === 0 ? 'Google Drive 下载完成' : 'Google Drive 下载失败',
-        stage: res.code === 0 ? 'done' : 'error',
-        percent: 100,
-        message: res.stderr || res.stdout,
-      });
-      return res;
-    });
+    const repoName = path.basename(cwd) || cwd;
+    return runTrackedIpcTask(
+      taskId,
+      'Google Drive 下载失败',
+      async () => {
+        emitProgress({ taskId, label: '正在从 Google Drive 下载大文件...', stage: 'start' });
+        const res = await dvcService.dvcPull(cwd, targets, makeOutputEmitter(taskId, '正在从 Google Drive 下载...'), cfg.customDvcPath);
+        emitProgress({
+          taskId,
+          label: res.code === 0 ? 'Google Drive 下载完成' : 'Google Drive 下载失败',
+          stage: res.code === 0 ? 'done' : 'error',
+          percent: 100,
+          message: res.stderr || res.stdout,
+        });
+        showDesktopNotification(
+          res.code === 0 ? `DriveTree · DVC 拉取已完成 (${repoName})` : `DriveTree · DVC 拉取失败 (${repoName})`,
+          res.code === 0 ? '已从 Google Drive 下载所选 DVC 大文件。' : (res.stderr || res.stdout || 'DVC 下载失败')
+        );
+        return res;
+      },
+      (msg) => showDesktopNotification(`DriveTree · DVC 拉取异常 (${repoName})`, msg)
+    );
   });
 
   ipcMain.handle('dvc:checkout', async (_e, cwd: string) => {
@@ -827,9 +909,63 @@ function registerIpc() {
     const cfg = getAppCfg();
     return dvcService.listDvcAssets(cwd, checkCloudStatus, cfg.customDvcPath);
   });
+
+  ipcMain.handle('app:checkUpdate', () => {
+    const appRoot = path.resolve(__dirname, '..');
+    return appUpdateService.checkAppUpdate(appRoot);
+  });
+
+  ipcMain.handle('app:performUpdate', async () => {
+    const appRoot = path.resolve(__dirname, '..');
+    const taskId = `app-update-${Date.now()}`;
+    emitProgress({ taskId, label: '正在更新 DriveTree 版本...', stage: 'start', percent: 5 });
+    try {
+      const res = await appUpdateService.performAppUpdate(appRoot, {
+        onStage: (label, percent) => {
+          emitProgress({ taskId, label, stage: 'progress', percent });
+        },
+        onOutput: makeOutputEmitter(taskId, 'DriveTree 自更新...'),
+      });
+      emitProgress({
+        taskId,
+        label: res.ok ? res.message : (res.error || 'DriveTree 更新失败'),
+        stage: res.ok ? 'done' : 'error',
+        percent: 100,
+        message: res.error || res.message,
+      });
+      if (res.ok && res.updated) {
+        showDesktopNotification('DriveTree · 版本更新完成', `${res.message}，点击弹窗「立即重启」即可生效。`);
+      } else if (!res.ok) {
+        showDesktopNotification('DriveTree · 版本更新失败', res.error || res.message);
+      }
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      emitProgress({ taskId, label: 'DriveTree 更新异常', stage: 'error', percent: 100, message: msg });
+      showDesktopNotification('DriveTree · 版本更新异常', msg);
+      return {
+        ok: false,
+        updated: false,
+        oldSha: '',
+        newSha: '',
+        installedDeps: false,
+        needsRestart: false,
+        message: msg,
+        error: msg,
+      };
+    }
+  });
+
+  ipcMain.handle('app:relaunch', () => {
+    app.relaunch();
+    app.exit(0);
+  });
 }
 
 app.whenReady().then(() => {
+  if (process.platform === 'win32') {
+    app.setAppUserModelId('com.drivetree.app');
+  }
   registerIpc();
   createWindow();
 

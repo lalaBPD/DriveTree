@@ -207,3 +207,36 @@ export interface RepoTabData {
   status: GitStatusResult;
   assets: DvcAssetItem[];
 }
+
+export interface AppUpdateCommit {
+  shortSha: string;
+  subject: string;
+  relativeTime: string;
+}
+
+export interface AppUpdateCheckResult {
+  ok: boolean;
+  isGitRepo: boolean;
+  appRoot: string;
+  branch: string;
+  currentSha: string;
+  currentSubject: string;
+  currentDate: string;
+  remoteUrl: string;
+  behindCount: number;
+  aheadCount: number;
+  hasLocalChanges: boolean;
+  incomingCommits: AppUpdateCommit[];
+  error?: string;
+}
+
+export interface AppUpdatePerformResult {
+  ok: boolean;
+  updated: boolean;
+  oldSha: string;
+  newSha: string;
+  installedDeps: boolean;
+  needsRestart: boolean;
+  message: string;
+  error?: string;
+}
