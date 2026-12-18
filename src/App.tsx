@@ -170,6 +170,16 @@ export default function App() {
     try {
       const data = await window.drivetree.repo.loadAll(repoPath, checkCloudStatus);
       setRepoDataMap((prev) => ({ ...prev, [repoPath]: data }));
+      if (data.dvcInfo.remotes.some((r) => r.isGDrive)) {
+        window.drivetree.config
+          .get()
+          .then((freshCfg) => {
+            if (freshCfg.gdriveDefault) {
+              setConfig((prev) => ({ ...prev, gdriveDefault: freshCfg.gdriveDefault }));
+            }
+          })
+          .catch(() => undefined);
+      }
       return data;
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
@@ -580,7 +590,8 @@ export default function App() {
       {showAddRepo && (
         <AddRepoModal
           defaultDriveRepoPath={defaultDriveEntry?.repoPath}
-          defaultDriveFolderId={defaultDriveEntry?.folderId}
+          defaultDriveFolderId={defaultDriveEntry?.folderId || config.gdriveDefault?.folderInput}
+          defaultDrivePreset={config.gdriveDefault}
           onClose={() => setShowAddRepo(false)}
           onOpenExisting={(dir) => openRepoTab(dir)}
           onInitNew={async (dir, withDvc) => {
@@ -659,6 +670,10 @@ export default function App() {
                   repoName,
                   detail: `已从 Google Drive 还原并同步至 ${options.targetDir}`,
                 });
+                const freshCfg = await window.drivetree.config.get().catch(() => null);
+                if (freshCfg?.gdriveDefault) {
+                  setConfig((prev) => ({ ...prev, gdriveDefault: freshCfg.gdriveDefault }));
+                }
                 await openRepoTab(options.targetDir);
               }
             } catch (err) {
@@ -703,6 +718,7 @@ export default function App() {
           summary={activeData.summary}
           dvcInfo={activeData.dvcInfo}
           thresholdMB={config.largeFileThresholdMB}
+          defaultPreset={config.gdriveDefault}
           onClose={() => setShowDriveSettings(false)}
           onInstallHooks={() =>
             runAction(
@@ -724,12 +740,20 @@ export default function App() {
               }
               if (payload.gdriveConfig) {
                 const cfg: GDriveRemoteConfig = payload.gdriveConfig;
-                const dvcRes = await window.drivetree.dvc.configureGDrive(activeRepoPath, cfg);
+                const dvcRes = await window.drivetree.dvc.configureGDrive(
+                  activeRepoPath,
+                  cfg,
+                  payload.saveAsDefault
+                );
                 if (dvcRes.stdout.trim()) setLogs((p) => [...p.slice(-200), dvcRes.stdout.trim()]);
                 if (dvcRes.stderr.trim()) setLogs((p) => [...p.slice(-200), dvcRes.stderr.trim()]);
                 if (dvcRes.code !== 0) {
                   showToast(dvcRes.stderr || '配置 Google Drive 远端失败', true);
                   return false;
+                }
+                const freshCfg = await window.drivetree.config.get().catch(() => null);
+                if (freshCfg?.gdriveDefault) {
+                  setConfig((prev) => ({ ...prev, gdriveDefault: freshCfg.gdriveDefault }));
                 }
               }
               await loadRepo(activeRepoPath, false);

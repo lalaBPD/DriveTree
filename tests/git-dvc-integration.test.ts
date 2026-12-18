@@ -128,6 +128,17 @@ test('configureGDriveRemote writes .dvc/config and .dvc/config.local and getDvcI
     assert.equal(info.remotes[0].authMode, 'custom_oauth');
     assert.equal(info.remotes[0].hasClientId, true);
     assert.equal(info.remotes[0].hasClientSecret, true);
+
+    const preset = dvcService.readRepoGDrivePreset(repoDir);
+    assert.deepEqual(preset, {
+      remoteName: 'mygdrive',
+      folderInput: '1AbCdEfGhIjKlMnOpQrStUvWxYz012345',
+      useAutoSubfolder: true,
+      authMode: 'custom_oauth',
+      clientId: 'test-client.apps.googleusercontent.com',
+      clientSecret: 'test-oauth-secret-placeholder',
+      serviceAccountPath: undefined,
+    });
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });
   }

@@ -56,8 +56,9 @@ const api = {
   dvc: {
     init: (cwd: string) => ipcRenderer.invoke('dvc:init', cwd),
     installHooks: (cwd: string) => ipcRenderer.invoke('dvc:installHooks', cwd),
-    configureGDrive: (cwd: string, config: GDriveRemoteConfig) =>
-      ipcRenderer.invoke('dvc:configureGDrive', cwd, config),
+    configureGDrive: (cwd: string, config: GDriveRemoteConfig, saveAsDefault = true) =>
+      ipcRenderer.invoke('dvc:configureGDrive', cwd, config, saveAsDefault),
+    readGDrivePreset: (cwd: string) => ipcRenderer.invoke('dvc:readGDrivePreset', cwd),
     trackFile: (cwd: string, filePath: string) => ipcRenderer.invoke('dvc:trackFile', cwd, filePath),
     trackFiles: (cwd: string, filePaths: string[]) => ipcRenderer.invoke('dvc:trackFiles', cwd, filePaths),
     push: (cwd: string, targets?: string[]) => ipcRenderer.invoke('dvc:push', cwd, targets),

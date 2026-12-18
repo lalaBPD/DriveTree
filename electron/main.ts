@@ -95,6 +95,24 @@ function getAppCfg(): AppConfig {
   return loadConfig(app.getPath('userData'));
 }
 
+function maybeSaveGDriveDefaultFromRepo(
+  cwd: string,
+  forceOverwrite: boolean,
+  overrideUseAutoSubfolder?: boolean
+): void {
+  const current = getAppCfg();
+  if (!forceOverwrite && current.gdriveDefault) return;
+  const preset = dvcService.readRepoGDrivePreset(cwd);
+  if (!preset) return;
+  if (overrideUseAutoSubfolder !== undefined) {
+    preset.useAutoSubfolder = overrideUseAutoSubfolder;
+  }
+  saveConfig(app.getPath('userData'), {
+    ...current,
+    gdriveDefault: preset,
+  });
+}
+
 function createWindow() {
   const iconFile = path.join(__dirname, '..', 'build', 'icon.ico');
   mainWindow = new BrowserWindow({
@@ -202,6 +220,10 @@ function registerIpc() {
       dvcService.listDvcAssets(cwd, checkCloudStatus, cfg.customDvcPath),
     ]);
 
+    if (!cfg.gdriveDefault) {
+      maybeSaveGDriveDefaultFromRepo(cwd, false);
+    }
+
     return { summary, dvcInfo, commits, status, assets };
   });
 
@@ -304,6 +326,10 @@ function registerIpc() {
           },
           cfg.customDvcPath
         );
+
+        if (res.code === 0) {
+          maybeSaveGDriveDefaultFromRepo(options.targetDir, false, Boolean(options.subpath?.trim()));
+        }
 
         emitProgress({
           taskId,
@@ -694,10 +720,23 @@ function registerIpc() {
     return dvcService.installDvcHooks(cwd, undefined, cfg.customDvcPath);
   });
 
-  ipcMain.handle('dvc:configureGDrive', async (_e, cwd: string, config: GDriveRemoteConfig) => {
-    const cfg = getAppCfg();
-    return dvcService.configureGDriveRemote(cwd, config, undefined, cfg.customDvcPath);
-  });
+  ipcMain.handle(
+    'dvc:configureGDrive',
+    async (_e, cwd: string, config: GDriveRemoteConfig, saveAsDefault = true) => {
+      const cfg = getAppCfg();
+      const res = await dvcService.configureGDriveRemote(cwd, config, undefined, cfg.customDvcPath);
+      if (res.code === 0 && saveAsDefault) {
+        maybeSaveGDriveDefaultFromRepo(
+          cwd,
+          true,
+          config.subpath !== undefined ? Boolean(config.subpath.trim()) : true
+        );
+      }
+      return res;
+    }
+  );
+
+  ipcMain.handle('dvc:readGDrivePreset', (_e, cwd: string) => dvcService.readRepoGDrivePreset(cwd));
 
   ipcMain.handle('dvc:trackFile', async (_e, cwd: string, filePath: string) => {
     const cfg = getAppCfg();

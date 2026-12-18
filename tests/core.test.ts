@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import {
   buildGDriveRemoteUrl,
@@ -7,6 +10,7 @@ import {
   parseDvcYaml,
   parseGDriveRemoteUrl,
 } from '../electron/services/dvcService';
+import { loadConfig, saveConfig } from '../electron/services/store';
 import type { CommitRecord } from '../electron/types';
 import { computeGraphLayout } from '../src/utils/graphLayout';
 
@@ -141,4 +145,53 @@ test('computeGraphLayout assigns lanes for linear, fork, and merge commits', () 
   assert.equal(rows[1].lane, 0);
   assert.equal(rows[2].lane, 1);
   assert.equal(rows[3].lane, 0);
+});
+
+test('saveConfig and loadConfig persist and sanitize gdriveDefault preset', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'drivetree-store-'));
+  try {
+    saveConfig(tmpDir, {
+      openRepos: ['D:/Project_S'],
+      activeRepo: 'D:/Project_S',
+      theme: 'dark',
+      largeFileThresholdMB: 25,
+      gdriveDefault: {
+        remoteName: ' mygdrive ',
+        folderInput: ' 1SUFvejmSoVACX2geUZWrvDpIyHNGyyxQ ',
+        useAutoSubfolder: true,
+        authMode: 'custom_oauth',
+        clientId: ' test-id.apps.googleusercontent.com ',
+        clientSecret: ' test-secret ',
+      },
+    });
+
+    const loaded = loadConfig(tmpDir);
+    assert.deepEqual(loaded.gdriveDefault, {
+      remoteName: 'mygdrive',
+      folderInput: '1SUFvejmSoVACX2geUZWrvDpIyHNGyyxQ',
+      useAutoSubfolder: true,
+      authMode: 'custom_oauth',
+      clientId: 'test-id.apps.googleusercontent.com',
+      clientSecret: 'test-secret',
+      serviceAccountPath: undefined,
+    });
+
+    // Empty folderInput should be dropped instead of producing a broken preset
+    saveConfig(tmpDir, {
+      openRepos: [],
+      activeRepo: null,
+      theme: 'dark',
+      largeFileThresholdMB: 50,
+      gdriveDefault: {
+        remoteName: 'mygdrive',
+        folderInput: '   ',
+        useAutoSubfolder: true,
+        authMode: 'default_oauth',
+      },
+    });
+    const loadedEmpty = loadConfig(tmpDir);
+    assert.equal(loadedEmpty.gdriveDefault, undefined);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

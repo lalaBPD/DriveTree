@@ -10,6 +10,7 @@ import {
   DvcRemoteConfigInfo,
   GDriveCloneAuthOptions,
   GDriveCloneOptions,
+  GDriveDefaultPreset,
   GDriveRemoteConfig,
   GDriveRemoteRepoEntry,
 } from '../types';
@@ -945,6 +946,7 @@ interface ResolvedCloneAuth {
 function readRepoGDriveCredentials(repoPath: string): {
   remoteName: string;
   folderId: string;
+  subpath: string;
   authMode: 'custom_oauth' | 'default_oauth' | 'service_account';
   clientId?: string;
   clientSecret?: string;
@@ -980,10 +982,25 @@ function readRepoGDriveCredentials(repoPath: string): {
   return {
     remoteName: chosen.name,
     folderId: parsed.folderId,
+    subpath: parsed.subpath,
     authMode,
     clientId,
     clientSecret,
     serviceAccountPath,
+  };
+}
+
+export function readRepoGDrivePreset(repoPath: string): GDriveDefaultPreset | null {
+  const creds = readRepoGDriveCredentials(repoPath);
+  if (!creds || !creds.folderId) return null;
+  return {
+    remoteName: creds.remoteName || 'mygdrive',
+    folderInput: creds.folderId,
+    useAutoSubfolder: Boolean(creds.subpath),
+    authMode: creds.authMode,
+    clientId: creds.clientId,
+    clientSecret: creds.clientSecret,
+    serviceAccountPath: creds.serviceAccountPath,
   };
 }
 

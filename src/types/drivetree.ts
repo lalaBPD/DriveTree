@@ -1,11 +1,22 @@
 export type ThemeMode = 'dark' | 'light';
 
+export interface GDriveDefaultPreset {
+  remoteName: string;
+  folderInput: string;
+  useAutoSubfolder: boolean;
+  authMode: 'default_oauth' | 'custom_oauth' | 'service_account';
+  clientId?: string;
+  clientSecret?: string;
+  serviceAccountPath?: string;
+}
+
 export interface AppConfig {
   openRepos: string[];
   activeRepo: string | null;
   theme: ThemeMode;
   largeFileThresholdMB: number;
   customDvcPath?: string;
+  gdriveDefault?: GDriveDefaultPreset;
 }
 
 export interface CommandResult {
@@ -282,7 +293,12 @@ export interface DriveTreeApi {
   dvc: {
     init: (cwd: string) => Promise<CommandResult>;
     installHooks: (cwd: string) => Promise<CommandResult>;
-    configureGDrive: (cwd: string, config: GDriveRemoteConfig) => Promise<CommandResult>;
+    configureGDrive: (
+      cwd: string,
+      config: GDriveRemoteConfig,
+      saveAsDefault?: boolean
+    ) => Promise<CommandResult>;
+    readGDrivePreset: (cwd: string) => Promise<GDriveDefaultPreset | null>;
     trackFile: (cwd: string, filePath: string) => Promise<CommandResult>;
     trackFiles: (cwd: string, filePaths: string[]) => Promise<CommandResult>;
     push: (cwd: string, targets?: string[]) => Promise<CommandResult>;

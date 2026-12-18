@@ -1,11 +1,22 @@
 export type ThemeMode = 'dark' | 'light';
 
+export interface GDriveDefaultPreset {
+  remoteName: string;
+  folderInput: string;
+  useAutoSubfolder: boolean;
+  authMode: 'default_oauth' | 'custom_oauth' | 'service_account';
+  clientId?: string;
+  clientSecret?: string;
+  serviceAccountPath?: string;
+}
+
 export interface AppConfig {
   openRepos: string[];
   activeRepo: string | null;
   theme: ThemeMode;
   largeFileThresholdMB: number;
   customDvcPath?: string;
+  gdriveDefault?: GDriveDefaultPreset;
 }
 
 export interface CommandResult {

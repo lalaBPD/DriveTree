@@ -16,6 +16,7 @@ import type {
   BranchInfo,
   DvcInfo,
   GDriveCloneOptions,
+  GDriveDefaultPreset,
   GDriveRemoteConfig,
   GDriveRemoteRepoEntry,
   PushSessionDetail,
@@ -63,6 +64,7 @@ interface AddRepoModalProps {
   onCloneFromGDrive: (options: GDriveCloneOptions) => void;
   defaultDriveRepoPath?: string;
   defaultDriveFolderId?: string;
+  defaultDrivePreset?: GDriveDefaultPreset | null;
 }
 
 export const AddRepoModal: React.FC<AddRepoModalProps> = ({
@@ -73,6 +75,7 @@ export const AddRepoModal: React.FC<AddRepoModalProps> = ({
   onCloneFromGDrive,
   defaultDriveRepoPath,
   defaultDriveFolderId,
+  defaultDrivePreset,
 }) => {
   const [mode, setMode] = useState<'menu' | 'clone' | 'clone-gdrive' | 'init'>('menu');
   const [cloneUrl, setCloneUrl] = useState('');
@@ -80,13 +83,17 @@ export const AddRepoModal: React.FC<AddRepoModalProps> = ({
   const [pullDvc, setPullDvc] = useState(true);
   const [withDvc, setWithDvc] = useState(true);
 
-  const [gdriveFolderInput, setGdriveFolderInput] = useState(defaultDriveFolderId || '');
+  const [gdriveFolderInput, setGdriveFolderInput] = useState(
+    defaultDriveFolderId || defaultDrivePreset?.folderInput || ''
+  );
   const [gdriveSubpath, setGdriveSubpath] = useState('');
   const [reuseSavedCreds, setReuseSavedCreds] = useState(Boolean(defaultDriveRepoPath));
-  const [authMode, setAuthMode] = useState<'custom_oauth' | 'default_oauth' | 'service_account'>('custom_oauth');
-  const [clientId, setClientId] = useState('');
-  const [clientSecret, setClientSecret] = useState('');
-  const [serviceAccountPath, setServiceAccountPath] = useState('');
+  const [authMode, setAuthMode] = useState<'custom_oauth' | 'default_oauth' | 'service_account'>(
+    defaultDrivePreset?.authMode || 'custom_oauth'
+  );
+  const [clientId, setClientId] = useState(defaultDrivePreset?.clientId || '');
+  const [clientSecret, setClientSecret] = useState(defaultDrivePreset?.clientSecret || '');
+  const [serviceAccountPath, setServiceAccountPath] = useState(defaultDrivePreset?.serviceAccountPath || '');
   const [scanning, setScanning] = useState(false);
   const [scannedRepos, setScannedRepos] = useState<GDriveRemoteRepoEntry[] | null>(null);
   const [gdriveError, setGdriveError] = useState<string | null>(null);
@@ -461,7 +468,14 @@ export const AddRepoModal: React.FC<AddRepoModalProps> = ({
 
             {(!reuseSavedCreds || !defaultDriveRepoPath) && (
               <div className="space-y-2">
-                <div className="font-medium text-[var(--dt-text)]">Google Drive 认证凭据</div>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-medium text-[var(--dt-text)]">Google Drive 认证凭据</div>
+                  {!defaultDriveRepoPath && defaultDrivePreset && (
+                    <span className="text-[11px]" style={{ color: 'var(--dt-drive)' }}>
+                      ✓ 已自动填入全局默认凭据
+                    </span>
+                  )}
+                </div>
                 <div className="space-y-1">
                   <label className="flex items-center gap-2 cursor-pointer">
                     <input
@@ -688,11 +702,13 @@ interface DriveSettingsModalProps {
   summary: RepoSummary;
   dvcInfo: DvcInfo;
   thresholdMB: number;
+  defaultPreset?: GDriveDefaultPreset | null;
   onClose: () => void;
   onSave: (payload: {
     gdriveConfig?: GDriveRemoteConfig;
     originUrl?: string;
     thresholdMB: number;
+    saveAsDefault: boolean;
   }) => Promise<boolean>;
   onInstallHooks: () => void;
 }
@@ -723,25 +739,37 @@ export const DriveSettingsModal: React.FC<DriveSettingsModalProps> = ({
   summary,
   dvcInfo,
   thresholdMB,
+  defaultPreset,
   onClose,
   onSave,
   onInstallHooks,
 }) => {
   const existingGDrive = dvcInfo.remotes.find((r) => r.isGDrive);
   const existingOrigin = summary.remotes.find((r) => r.name === 'origin');
+  const canUsePreset = !existingGDrive && Boolean(defaultPreset?.folderInput);
 
-  const [remoteName, setRemoteName] = useState(existingGDrive?.name || 'mygdrive');
-  const [folderInput, setFolderInput] = useState(existingGDrive?.folderId || '');
+  const [remoteName, setRemoteName] = useState(
+    existingGDrive?.name || (canUsePreset ? defaultPreset?.remoteName : undefined) || 'mygdrive'
+  );
+  const [folderInput, setFolderInput] = useState(
+    existingGDrive?.folderId || (canUsePreset ? defaultPreset?.folderInput : undefined) || ''
+  );
   const [useAutoSubfolder, setUseAutoSubfolder] = useState(
-    existingGDrive ? Boolean(existingGDrive.subpath) : true
+    existingGDrive ? Boolean(existingGDrive.subpath) : (defaultPreset?.useAutoSubfolder ?? true)
   );
   const [subpath, setSubpath] = useState(existingGDrive?.subpath || summary.name);
   const [authMode, setAuthMode] = useState<GDriveRemoteConfig['authMode']>(
-    existingGDrive && existingGDrive.authMode !== 'other' ? existingGDrive.authMode : 'custom_oauth'
+    existingGDrive && existingGDrive.authMode !== 'other'
+      ? existingGDrive.authMode
+      : (canUsePreset && defaultPreset ? defaultPreset.authMode : 'custom_oauth')
   );
-  const [clientId, setClientId] = useState('');
-  const [clientSecret, setClientSecret] = useState('');
-  const [serviceAccountPath, setServiceAccountPath] = useState(existingGDrive?.serviceAccountPath || '');
+  const [clientId, setClientId] = useState(canUsePreset ? (defaultPreset?.clientId || '') : '');
+  const [clientSecret, setClientSecret] = useState(canUsePreset ? (defaultPreset?.clientSecret || '') : '');
+  const [serviceAccountPath, setServiceAccountPath] = useState(
+    existingGDrive?.serviceAccountPath || (canUsePreset ? (defaultPreset?.serviceAccountPath || '') : '')
+  );
+  const [prefilledFromDefault, setPrefilledFromDefault] = useState(canUsePreset);
+  const [saveAsDefault, setSaveAsDefault] = useState(true);
   const [originUrl, setOriginUrl] = useState(existingOrigin?.url || '');
   const [localThreshold, setLocalThreshold] = useState(String(thresholdMB));
   const [saving, setSaving] = useState(false);
@@ -781,6 +809,36 @@ export const DriveSettingsModal: React.FC<DriveSettingsModalProps> = ({
             </button>
           )}
         </div>
+
+        {prefilledFromDefault && (
+          <div className="p-2.5 rounded-lg border border-[var(--dt-border)] bg-[var(--dt-sidebar)] flex items-center justify-between gap-2">
+            <div className="text-[11px] leading-relaxed">
+              <span className="font-semibold" style={{ color: 'var(--dt-drive)' }}>
+                ✓ 已自动填入全局默认 Google Drive 配置
+              </span>
+              <span className="text-[var(--dt-muted)] ml-1">
+                （子目录已自动设为当前仓库名「{summary.name}」，直接点击「保存配置」即可绑定）
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setRemoteName('mygdrive');
+                setFolderInput('');
+                setUseAutoSubfolder(true);
+                setSubpath(summary.name);
+                setAuthMode('custom_oauth');
+                setClientId('');
+                setClientSecret('');
+                setServiceAccountPath('');
+                setPrefilledFromDefault(false);
+              }}
+              className="px-2 py-1 rounded border border-[var(--dt-border)] bg-[var(--dt-elevated)] hover:bg-[var(--dt-hover)] text-[11px] shrink-0 cursor-pointer"
+            >
+              清空重填
+            </button>
+          </div>
+        )}
 
         {/* Folder ID */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -950,6 +1008,16 @@ export const DriveSettingsModal: React.FC<DriveSettingsModalProps> = ({
           </div>
         </div>
 
+        <label className="flex items-center gap-2 cursor-pointer text-[var(--dt-text)] px-0.5">
+          <input
+            type="checkbox"
+            checked={saveAsDefault}
+            onChange={(e) => setSaveAsDefault(e.target.checked)}
+            className="accent-blue-500"
+          />
+          <span>保存为全局默认配置（以后新建 / 打开新项目时自动填入 Folder ID 与认证凭据）</span>
+        </label>
+
         {errorMsg && (
           <div
             className="p-2.5 rounded-lg border text-xs"
@@ -1018,6 +1086,7 @@ export const DriveSettingsModal: React.FC<DriveSettingsModalProps> = ({
                     : undefined,
                   originUrl: originUrl.trim() || undefined,
                   thresholdMB: numThreshold,
+                  saveAsDefault,
                 });
                 if (ok) {
                   onClose();
